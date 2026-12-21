@@ -1,0 +1,384 @@
+import React,{useState,useEffect,useMemo,useRef,useCallback} from "react";
+import {Image,View,Text,TextInput,Pressable,ScrollView,FlatList,Modal,Switch,
+  ActivityIndicator,StyleSheet,Platform,StatusBar,useWindowDimensions} from "react-native";
+import * as SecureStore from "expo-secure-store";
+import Constants from "expo-constants";
+import {Ionicons} from "@expo/vector-icons";
+import {SafeAreaProvider,SafeAreaView} from "react-native-safe-area-context";
+const {splitAmounts}=require("./splitAmounts");
+
+const C={bg:"#0B1412",card:"#121F1A",ink:"#F0F6F3",muted:"#91A29A",line:"#25352F",
+  accent:"#2DD184",accentText:"#081910",accentSoft:"#163B2D",green:"#36D990",
+  dark:"#14241E",mint:"#133D2B",red:"#FF9686",danger:"#A3382D",
+  amber:"#FFB64D",white:"#F0F6F3"};
+const categories=["Food","Travel","Shopping","Education","Health","Bills","Entertainment","Other"];
+const icons={Food:"restaurant-outline",Travel:"car-outline",Shopping:"bag-handle-outline",
+  Education:"school-outline",Health:"medical-outline",Bills:"receipt-outline",
+  Entertainment:"game-controller-outline",Other:"ellipsis-horizontal",Uncategorized:"card-outline"};
+const pages=[["Overview","grid-outline"],["Transactions","swap-horizontal-outline"],["Friends","people-outline"],
+  ["Budgets","wallet-outline"],["Settings","settings-outline"]];
+const web=Platform.OS==="web";
+const money=n=>"₹"+Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
+const monthOf=d=>{const p=new Intl.DateTimeFormat("en-IN",{year:"numeric",month:"2-digit",timeZone:"Asia/Kolkata"}).formatToParts(new Date(d));
+  return p.find(x=>x.type==="year").value+"-"+p.find(x=>x.type==="month").value;};
+const monthName=m=>m==="all"?"All months":new Date(m+"-01T12:00:00Z").toLocaleDateString("en-IN",{month:"long",year:"numeric",timeZone:"Asia/Kolkata"});
+const shift=(m,n)=>{const [y,v]=m.split("-").map(Number);return new Date(Date.UTC(y,v-1+n,1,12)).toISOString().slice(0,7);};
+const dateLabel=d=>new Date(d).toLocaleString("en-IN",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"});
+const sum=(rows,f)=>rows.reduce((t,r)=>t+Number(f(r)||0),0);
+const personal=t=>Number(t.personal_amount??t.amount);
+const validAmount=s=>/^\d{1,12}(\.\d{1,2})?$/.test(String(s).trim())&&Number(s)>0;
+
+function BrandMark({size=47}){
+  return <View style={[S.brandMark,{width:size,height:size,borderRadius:size*.29,overflow:"hidden"}]}>
+    <Image accessible accessibilityLabel="FamExpenseTracker ledger logo" source={require("./ledger-logo.webp")} resizeMode="cover" style={{width:size*1.16,height:size*1.16,flexShrink:0}}/>
+  </View>;
+}
+function Icon({name,size=20,color=C.accent}){return <Ionicons name={name} size={size} color={color}/>;}
+function Txt({children,style,...props}){return <Text style={[S.text,style]} {...props}>{children}</Text>;}
+function Button({title,onPress,icon,secondary=false,danger=false,disabled=false,style}){
+  return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress}
+    style={({pressed})=>[S.button,secondary&&S.secondary,danger&&S.danger,disabled&&{opacity:.45},pressed&&{opacity:.8},style]}>
+    {icon&&<Icon name={icon} color={secondary?C.accent:danger?C.white:C.accentText}/>}
+    <Txt style={{fontWeight:"700",color:secondary?C.accent:danger?C.white:C.accentText,textAlign:"center"}}>{title}</Txt>
+  </Pressable>;
+}
+function Chip({title,selected,onPress}){return <Pressable accessibilityRole="button" accessibilityState={{selected}} onPress={onPress} style={[S.chip,selected&&S.chipOn]}>
+  <Txt style={{fontSize:13,fontWeight:selected?"700":"500",color:selected?C.accentText:C.muted}}>{title}</Txt></Pressable>;}
+function Card({children,style}){return <View style={[S.card,style]}>{children}</View>;}
+function Heading({title,sub,action,onPress}){return <View style={S.sectionHead}>
+  <View style={{flex:1}}><Txt style={S.h2}>{title}</Txt>{sub&&<Txt style={S.muted}>{sub}</Txt>}</View>
+  {action&&<Pressable onPress={onPress} style={{paddingVertical:8}}><Txt style={S.link}>{action}</Txt></Pressable>}</View>;}
+function Field({label,...props}){return <View style={{gap:6}}>{label&&<Txt style={S.label}>{label}</Txt>}
+  <TextInput placeholderTextColor="#91A29A" selectionColor={C.accent} style={S.input} {...props}/></View>;}
+function Empty({icon="checkmark-circle-outline",title,body}){return <Card style={{alignItems:"center",padding:28,gap:8}}>
+  <Icon name={icon} size={32}/><Txt style={S.h3}>{title}</Txt><Txt style={[S.muted,{textAlign:"center"}]}>{body}</Txt></Card>;}
+function ErrorLine({text}){return text?<Txt style={S.error}>{text}</Txt>:null;}
+function Period({month,setMonth,all=false}){
+  const actual=month==="all"?monthOf(new Date()):month;
+  return <View style={[S.row,{justifyContent:"space-between",gap:8}]}>
+    <Pressable accessibilityLabel="Previous month" onPress={()=>setMonth(shift(actual,-1))} style={S.iconButton}><Icon name="chevron-back"/></Pressable>
+    <Pressable onPress={()=>setMonth(monthOf(new Date()))} style={{flex:1,alignItems:"center",padding:8}}><Txt style={S.label}>{monthName(month)}</Txt></Pressable>
+    <Pressable accessibilityLabel="Next month" onPress={()=>setMonth(shift(actual,1))} style={S.iconButton}><Icon name="chevron-forward"/></Pressable>
+    {all&&<Chip title="All" selected={month==="all"} onPress={()=>setMonth(month==="all"?monthOf(new Date()):"all")}/>}
+  </View>;
+}
+function TxRow({item,onPress}){
+  const debit=item.type==="DEBIT",shared=debit&&Number(item.friends_share)>0;
+  return <Pressable onPress={()=>onPress(item)} style={({pressed})=>[S.tx,pressed&&{backgroundColor:C.bg}]}>
+    <View style={[S.avatar,{backgroundColor:debit?C.accentSoft:C.mint}]}><Icon name={debit?(icons[item.category]||"card-outline"):"arrow-down-outline"} color={debit?C.accent:C.green}/></View>
+    <View style={{flex:1,minWidth:0,gap:3}}>
+      <Txt numberOfLines={1} style={S.label}>{item.reason||item.person||"Transaction"}</Txt>
+      <Txt numberOfLines={1} style={S.muted}>{item.category||(debit?"Uncategorized":"Received")} · {dateLabel(item.occurred_at)}</Txt>
+    </View>
+    <View style={{alignItems:"flex-end",gap:3,maxWidth:"44%"}}>
+      <Txt style={{fontWeight:"700",color:debit?C.ink:C.green}}>{debit?"−":"+"}{money(item.amount)}</Txt>
+      {shared&&<Txt style={S.muted}>Mine {money(personal(item))}</Txt>}
+    </View><Icon name="chevron-forward" size={16} color="#91A29A"/>
+  </Pressable>;
+}
+function Dialog({title,sub,close,busy,children}){
+  return <Modal visible transparent animationType="fade" onRequestClose={()=>!busy&&close()}>
+    <View style={S.overlay}><View style={S.dialog}>
+      <View style={S.sectionHead}><View style={{flex:1}}><Txt style={S.h2}>{title}</Txt>{sub&&<Txt style={S.muted}>{sub}</Txt>}</View>
+      <Pressable accessibilityLabel="Close dialog" disabled={busy} onPress={close} style={S.iconButton}><Icon name="close"/></Pressable></View>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:16,paddingBottom:6}}>{children}</ScrollView>
+    </View></View>
+  </Modal>;
+}
+async function request(base,key,path,method="GET",body){
+  const res=await fetch(base+path,{method,headers:{"x-dev-key":key,"Content-Type":"application/json"},
+    ...(body===undefined?{}:{body:JSON.stringify(body)})});
+  const raw=await res.text();let data;try{data=JSON.parse(raw);}catch{data={message:raw};}
+  if(!res.ok)throw Error(data.message||"Request failed ("+res.status+")");
+  return data;
+}
+
+export default function FinanceApp({nativeApi}){
+  const base = web ? "/api" : nativeApi;
+  const [key,setKey]=useState(""),[session,setSession]=useState(null),[loading,setLoading]=useState(true),[error,setError]=useState("");
+  const signing=useRef(false);
+  async function login(value){
+    const clean=value.trim();if(!clean){setError("Enter your mobile access key.");setLoading(false);return;}
+    if(signing.current)return;signing.current=true;setLoading(true);setError("");
+    try{const data=await request(base,clean,"/transactions");
+      if(!Array.isArray(data.transactions))throw Error("Unexpected backend response.");
+      if(!web){try{await SecureStore.setItemAsync("mobile_dev_key",clean);}catch{}}
+      setSession({key:clean,initial:data.transactions});setKey("");
+    }catch(e){setError(e.message==="Network request failed"?"Cannot reach your backend. Check that it is running and your phone is connected.":e.message);}
+    finally{signing.current=false;setLoading(false);}
+  }
+  useEffect(()=>{let alive=true;(async()=>{try{const saved=web?null:await SecureStore.getItemAsync("mobile_dev_key");
+    if(!alive)return;if(saved)await login(saved);else setLoading(false);}catch{if(alive)setLoading(false);}})();return()=>{alive=false;};},[]);
+  async function logout(){if(!web)try{await SecureStore.deleteItemAsync("mobile_dev_key");}catch{}setSession(null);setError("");}
+  return <SafeAreaProvider><SafeAreaView style={S.root}><StatusBar barStyle="light-content" backgroundColor={C.bg}/>
+    {session?<Connected base={base} session={session} logout={logout}/>:<View style={S.loginWrap}>
+      <Card style={{maxWidth:440,width:"100%",padding:28,gap:18}}>
+        <BrandMark size={62}/>
+        <Txt style={S.h1}>FamExpense</Txt><Txt style={[S.muted,{fontSize:15}]}>Independent tracker for FamApp transactions.</Txt>
+        <Field label="Mobile access key" placeholder="Enter your private access key" secureTextEntry value={key} onChangeText={setKey} autoCapitalize="none" autoCorrect={false}/>
+        <ErrorLine text={error}/><Button title={loading?"Connecting…":"Connect"} icon="lock-closed-outline" disabled={loading} onPress={()=>login(key)}/>
+        <Txt style={S.muted}>{web?"Your key stays in memory until this browser tab is refreshed.":"Your access key is stored securely on this device."}</Txt>
+      </Card>
+    </View>}
+  </SafeAreaView></SafeAreaProvider>;
+}
+
+function Connected({base,session,logout}){
+  const {width}=useWindowDimensions(),wide=width>=850;
+  const [page,setPage]=useState("Overview"),[month,setMonth]=useState(monthOf(new Date()));
+  const [tx,setTx]=useState(session.initial),[balances,setBalances]=useState([]),[matches,setMatches]=useState([]),
+    [budget,setBudget]=useState([]),[budgetMonth,setBudgetMonth]=useState(monthOf(new Date()));
+  const [search,setSearch]=useState(""),[filter,setFilter]=useState("All"),[busy,setBusy]=useState(false),
+    [error,setError]=useState(""),[notice,setNotice]=useState(""),[sheet,setSheet]=useState(null),[lastSync,setLastSync]=useState(new Date()),[lastSettlement,setLastSettlement]=useState(null);
+  const syncing=useRef(false),requestId=useRef(0),budgetRequest=useRef(0);
+  const knownIds=useRef(new Set(session.initial.map(t=>t.transaction_id)));
+  const api=useCallback((path,method,body)=>request(base,session.key,path,method,body),[base,session.key]);
+  const refresh=useCallback(async()=>{
+    const id=++requestId.current;
+    const jobs=await Promise.allSettled([api("/transactions"),api("/balances"),api("/repayment-matches")]);
+    if(id!==requestId.current)return;
+    if(jobs[0].status==="fulfilled"){
+      const next=jobs[0].value.transactions||[];
+      const added=next.filter(t=>t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
+      knownIds.current=new Set(next.map(t=>t.transaction_id));
+      if(added.length)setNotice(added.length+" new expense"+(added.length===1?"":"s")+" to review in Transactions.");
+      setTx(next);setLastSync(new Date());
+    }
+    if(jobs[1].status==="fulfilled")setBalances(jobs[1].value.balances||[]);
+    if(jobs[2].status==="fulfilled")setMatches(jobs[2].value.matches||[]);
+    setError(jobs.some(j=>j.status==="rejected")?"Some data could not refresh. Your last available data is still shown.":"");
+  },[api]);
+  useEffect(()=>{refresh();const timer=setInterval(refresh,60000);return()=>{clearInterval(timer);requestId.current++;};},[refresh]);
+  const loadBudget=useCallback(async()=>{const id=++budgetRequest.current;try{
+    const r=await api("/budgets?month="+budgetMonth);if(id===budgetRequest.current)setBudget(r.budgets||[]);
+  }catch(e){if(id===budgetRequest.current)setError(e.message);}},[api,budgetMonth]);
+  useEffect(()=>{setBudget([]);return()=>{budgetRequest.current++;};},[budgetMonth]);
+  useEffect(()=>{if(page==="Budgets")loadBudget();},[page,loadBudget,tx]);
+  async function sync(){if(syncing.current)return;syncing.current=true;setBusy(true);setNotice("");try{const r=await api("/sync","POST");await refresh();setNotice("Synced · "+r.inserted+" new transactions");}catch(e){setError(e.message);}finally{syncing.current=false;setBusy(false);}}
+  const monthly=useMemo(()=>tx.filter(t=>month==="all"||monthOf(t.occurred_at)===month),[tx,month]);
+  const spending=monthly.filter(t=>t.type==="DEBIT"),paid=sum(spending,t=>t.amount),mine=sum(spending,personal),
+    received=sum(monthly.filter(t=>t.type==="CREDIT"),t=>t.amount),owed=sum(balances,b=>Math.max(0,Number(b.balance)));
+  const totals=Object.entries(spending.reduce((acc,t)=>{const k=t.category||"Uncategorized";acc[k]=(acc[k]||0)+personal(t);return acc;},{})).sort((a,b)=>b[1]-a[1]);
+  const visible=monthly.filter(t=>{
+    if(filter==="Paid"&&t.type!=="DEBIT"||filter==="Received"&&t.type!=="CREDIT"||filter==="Needs reason"&&(t.type!=="DEBIT"||t.reason?.trim()))return false;
+    return [t.person,t.reason,t.category,t.amount,t.transaction_id,dateLabel(t.occurred_at)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()));
+  });
+  function openTx(t){setSheet({kind:"detail",t});}
+  function navigate(p){setPage(p);setNotice("");}
+  function after(text,result,source){
+    if(source.kind==="repay"||source.kind==="match"&&!source.id){
+      if(result?.id)setLastSettlement({id:result.id,person:source.b?.person||source.r?.person});
+    }
+    if(source.kind==="undo")setLastSettlement(null);
+    setSheet(null);setNotice(text);refresh();if(page==="Budgets")loadBudget();
+  }
+  const top=<View style={S.top}>{!wide&&<BrandMark size={43}/>}<View style={{flex:1}}><Txt style={S.muted}>{page==="Overview"?"FamApp transactions":"Your expense tracker"}</Txt><Txt style={S.h1}>{page==="Overview"?"Your finances":page}</Txt></View>
+    <Pressable accessibilityLabel="Refresh data" onPress={refresh} style={S.iconButton}><Icon name="refresh-outline" size={21}/></Pressable></View>;
+  function overview(){return <View style={{gap:16}}>
+    <Period month={month} setMonth={setMonth} all/>
+    <View style={S.hero}>
+      <View style={S.heroGlow} pointerEvents="none"/><View style={S.heroGlowSmall} pointerEvents="none"/>
+      <View style={S.row}><Txt style={{color:"#A9CBB9",fontSize:14,flex:1}}>Personal spending · {monthName(month)}</Txt><View style={S.heroIcon}><Icon name="trending-down" size={21}/></View></View>
+      <Txt style={[S.heroAmount,{fontSize:wide?46:37}]} adjustsFontSizeToFit numberOfLines={1}>{money(mine)}</Txt>
+      <View style={S.heroDivider}/><View style={S.row}>
+        <View style={{flex:1}}><Txt style={S.heroLabel}>Cash paid</Txt><Txt style={S.heroValue}>{money(paid)}</Txt></View>
+        <View style={{flex:1}}><Txt style={S.heroLabel}>Friends' shares</Txt><Txt style={S.heroValue}>{money(paid-mine)}</Txt></View>
+      </View>
+    </View>
+    <View style={{flexDirection:wide?"row":"column",gap:12}}>
+      <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="arrow-down-circle-outline"/><Txt style={S.muted}>Cash received</Txt></View><Txt style={S.h2}>{money(received)}</Txt></Card>
+      <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="people-outline"/><Txt style={S.muted}>Total friends owe you · All time</Txt></View><Txt style={S.h2}>{money(owed)}</Txt></Card>
+    </View>
+    {spending.some(t=>!t.reason?.trim())&&<Pressable accessibilityRole="button" onPress={()=>{setFilter("Needs reason");setSearch("");navigate("Transactions");}} style={S.reviewRow}>
+      <View style={S.avatar}><Icon name="receipt-outline"/></View>
+      <View style={{flex:1}}><Txt style={S.label}>Review expenses</Txt><Txt style={S.muted}>{spending.filter(t=>!t.reason?.trim()).length} payments without a reason</Txt></View>
+      <Icon name="chevron-forward" size={18}/>
+    </Pressable>}
+    <Card style={{gap:16}}><Heading title="Spending breakdown" sub="Your actual share by category"/>
+      {totals.length?totals.map(([name,v],i)=><View key={name} style={{gap:6}}><View style={S.row}><Txt style={{flex:1}}>{name}</Txt><Txt style={S.label}>{money(v)}</Txt></View>
+        <View style={S.track}><View style={[S.fill,{width:Math.min(100,mine?100*v/mine:0)+"%",backgroundColor:[C.accent,"#73C8A6","#4A9A83","#68887D"][i%4]}]}/></View></View>)
+        :<Txt style={S.muted}>No personal expenses this period.</Txt>}
+    </Card>
+    <Card style={{padding:0,overflow:"hidden"}}><View style={{padding:16}}><Heading title="Recent activity" action="View all" onPress={()=>navigate("Transactions")}/></View>
+      {monthly.slice(0,6).map(t=><TxRow key={t.transaction_id} item={t} onPress={openTx}/>)}
+      {!monthly.length&&<View style={{padding:18}}><Txt style={S.muted}>No transactions this month.</Txt></View>}
+    </Card>
+  </View>;}
+  function transactions(){return <FlatList style={[{flex:1},web&&{minHeight:0}]} data={visible} keyExtractor={t=>String(t.transaction_id)}
+    contentContainerStyle={S.content} refreshing={busy} onRefresh={refresh}
+    ListHeaderComponent={<View style={{gap:13,marginBottom:8}}>
+      <Period month={month} setMonth={setMonth} all/>
+      <Field placeholder="Search names, amounts, categories…" value={search} onChangeText={setSearch}/>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
+      <Txt style={S.muted}>{visible.length} transactions</Txt>
+    </View>}
+    renderItem={({item})=><View style={{backgroundColor:C.card}}><TxRow item={item} onPress={openTx}/></View>}
+    ListEmptyComponent={<Empty icon="search-outline" title="No transactions found" body="Try another search or month."/>}/>;}
+  function friendsPage(){return <View style={{gap:15}}>
+    <View style={S.hero}><Txt style={S.heroLabel}>Outstanding from friends · All time</Txt><Txt style={S.heroAmount}>{money(owed)}</Txt></View>
+    <Heading title="Friend balances" sub="Recorded repayments are reflected here."/>
+    {!balances.length?<Empty title="No shared expenses yet" body="Open a paid transaction to split it with friends."/>:balances.map(b=><Card key={b.person} style={{gap:12}}>
+      <View style={S.row}><View style={S.avatar}><Txt style={{fontSize:20,fontWeight:"700",color:C.accent}}>{b.person.slice(0,1).toUpperCase()}</Txt></View>
+      <View style={{flex:1}}><Txt style={S.h3}>{b.person}</Txt><Txt style={S.muted}>Repaid {money(b.repaid)}</Txt></View>
+      <Txt style={{fontWeight:"700",color:Number(b.balance)>0?C.green:C.muted}}>{money(b.balance)}</Txt></View>
+      {Number(b.balance)>0&&<Button secondary title="Record repayment" onPress={()=>setSheet({kind:"repay",b})}/>}
+    </Card>)}
+    {lastSettlement&&<Button secondary title={"Undo last recorded repayment · "+lastSettlement.person} onPress={()=>setSheet({kind:"undo",b:lastSettlement})}/>}
+    <Heading title="Suggested repayments" sub="Review matching incoming transfers before updating balances."/>
+    {!matches.length?<Empty title="No matches to review" body="Matching credits will appear here automatically."/>:matches.map(r=><Card key={r.transaction_id} style={{gap:9}}>
+      <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.person}</Txt><Txt style={S.muted}>{dateLabel(r.occurred_at)}</Txt></View><Txt style={S.label}>{money(r.amount)}</Txt></View>
+      {r.manual?.length?r.manual.map(p=><Button secondary key={p.id} title={"Link existing repayment · "+dateLabel(p.occurred_at)} onPress={()=>setSheet({kind:"match",r,id:p.id})}/>)
+      :<Button title="Review match" onPress={()=>setSheet({kind:"match",r,id:null})}/>}
+    </Card>)}
+  </View>;}
+  function budgetsPage(){return <View style={{gap:14}}>
+    <Period month={budgetMonth} setMonth={setBudgetMonth}/>
+    <Heading title="Monthly limits" sub="Budgets use only your personal expenses."/>
+    {budget.map(b=>{const cap=Number(b.budget_limit||0),used=Number(b.spent||0),ratio=cap?used/cap:0;return <Card key={b.category} style={{gap:13}}>
+      <View style={S.row}><View style={S.avatar}><Icon name={icons[b.category]||"wallet-outline"}/></View>
+        <View style={{flex:1}}><Txt style={S.h3}>{b.category}</Txt><Txt style={S.muted}>{money(used)} spent</Txt></View>
+        <Pressable onPress={()=>setSheet({kind:"budget",b})}><Txt style={S.link}>{cap?"Edit":"Set limit"}</Txt></Pressable>
+      </View>{cap>0&&<><View style={S.track}><View style={[S.fill,{width:Math.min(100,ratio*100)+"%",backgroundColor:ratio>=1?C.red:ratio>=.8?C.amber:C.green}]}/></View>
+        <View style={S.row}><Txt style={{flex:1,color:ratio>=1?C.red:C.muted,fontSize:13}}>{used>cap?money(used-cap)+" over limit":money(cap-used)+" remaining"}</Txt><Txt style={S.muted}>{money(cap)} limit</Txt></View></>}
+    </Card>;})}
+    {!budget.length&&<Empty icon="wallet-outline" title="Budgets not loaded yet" body="Refresh or choose another month."/>}
+  </View>;}
+  async function push(enable){
+    setBusy(true);setNotice("");try{
+      if(!enable){await api("/push-device","DELETE");setNotice("Notifications disabled.");return;}
+      if(web||Constants.appOwnership==="expo"||Constants.executionEnvironment==="storeClient")throw Error("Background push notifications need your own Android build and FCM setup.");
+      const N=require("expo-notifications");
+      await N.setNotificationChannelAsync("expenses",{name:"Expense alerts",importance:N.AndroidImportance.DEFAULT});
+      let permission=await N.getPermissionsAsync();if(permission.status!=="granted")permission=await N.requestPermissionsAsync();
+      if(permission.status!=="granted")throw Error("Notification permission not granted.");
+      const projectId=Constants.easConfig?.projectId||Constants.expoConfig?.extra?.eas?.projectId;if(!projectId)throw Error("Set up your EAS project first.");
+      const token=(await N.getExpoPushTokenAsync({projectId})).data;await api("/push-device","PUT",{token});setNotice("Notifications registered.");
+    }catch(e){setError(e.message);}finally{setBusy(false);}
+  }
+  function settings(){return <View style={{gap:14}}>
+    <Card style={{gap:12}}><Heading title="Connection" sub="Your private local PostgreSQL-backed API"/><Txt style={S.muted}>Last refresh: {lastSync.toLocaleTimeString("en-IN")}</Txt>
+      <Button title={busy?"Working…":"Sync FamApp emails"} icon="sync-outline" disabled={busy} onPress={sync}/></Card>
+    <Card style={{gap:12}}><Heading title="Notifications" sub={web?"Manage alerts for your registered Android device.":"Real background alerts need an Android build and FCM credentials."}/>
+      {!web&&<Button title="Enable Android notifications" disabled={busy} onPress={()=>push(true)}/>}<Button secondary title="Disable registered notifications" disabled={busy} onPress={()=>push(false)}/></Card>
+    <Card style={{gap:12}}><Heading title="Access" sub="Disconnect this device without deleting your data."/><Button title="Disconnect" danger onPress={logout}/></Card>
+  </View>;}
+  const menu=<View style={[S.nav,wide?S.sidebar:S.bottomNav]}>
+    {wide&&<View style={{gap:7,padding:12,marginBottom:23}}><BrandMark/><Txt style={S.h2}>FamExpense</Txt><Txt style={S.muted}>FamApp transaction source</Txt></View>}
+    {pages.map(([name,icon])=><Pressable key={name} onPress={()=>navigate(name)} accessibilityRole="button" accessibilityState={{selected:page===name}} style={[wide?S.sideItem:S.navItem,page===name&&{backgroundColor:C.accentSoft}]}>
+      <Icon name={icon} color={page===name?C.accent:C.muted}/><Txt numberOfLines={1} style={{fontSize:wide?15:11,fontWeight:page===name?"700":"500",color:page===name?C.accent:C.muted}}>{!wide&&name==="Transactions"?"Activity":!wide&&name==="Overview"?"Home":name}</Txt></Pressable>)}
+    {wide&&<View style={{flex:1}}/>}
+    {wide&&<Txt style={[S.muted,{padding:12}]}>Local workspace</Txt>}
+  </View>;
+  return <View style={[S.shell,{flexDirection:wide?"row":"column"}]}>{wide&&menu}
+    <View style={[{flex:1,minWidth:0,maxWidth:wide?1100:undefined,width:"100%",alignSelf:"center"},web&&{minHeight:0,alignSelf:wide?"stretch":"center"}]}>
+      {top}{error&&<View style={S.banner}><Txt style={S.error}>{error}</Txt><Pressable onPress={()=>setError("")}><Icon name="close" color={C.red}/></Pressable></View>}
+      {notice&&<Pressable style={[S.banner,{backgroundColor:C.mint}]} onPress={()=>setNotice("")}><Txt style={{color:C.green,flex:1}}>{notice}</Txt><Icon name="close"/></Pressable>}
+      {page==="Transactions"?transactions():<ScrollView style={web?{flex:1,minHeight:0}:undefined} contentContainerStyle={S.content} keyboardShouldPersistTaps="handled">
+        {page==="Overview"?overview():page==="Friends"?friendsPage():page==="Budgets"?budgetsPage():settings()}
+      </ScrollView>}
+    </View>{!wide&&menu}
+    {!!sheet&&<Editor key={sheet.kind+String(sheet.t?.transaction_id||sheet.b?.category||sheet.b?.person||sheet.r?.transaction_id||"")}
+      sheet={sheet} setSheet={setSheet} api={api} month={budgetMonth} after={after}/>}
+  </View>;
+}
+
+function Editor({sheet,setSheet,api,month,after}){
+  const {kind,t,b,r,id}=sheet;
+  const [reason,setReason]=useState(t?.reason||""),[category,setCategory]=useState(t?.category||""),
+    [amount,setAmount]=useState(b?.budget_limit?String(b.budget_limit):""),[note,setNote]=useState(""),
+    [busy,setBusy]=useState(false),[error,setError]=useState("");
+  const [details,setDetails]=useState(null),[friends,setFriends]=useState([]),[selected,setSelected]=useState([]),
+    [newName,setNewName]=useState(""),[includeMe,setIncludeMe]=useState(true),[method,setMethod]=useState("equal"),
+    [values,setValues]=useState({}),[loading,setLoading]=useState(kind==="split");
+  const [remove,setRemove]=useState(false),[confirm,setConfirm]=useState(false);
+  const lock=useRef(false);
+  const close=()=>setSheet(null);
+  async function run(fn,message){if(lock.current)return;lock.current=true;setBusy(true);setError("");try{const result=await fn();after(message,result,sheet);}catch(e){setError(e.message);}finally{lock.current=false;setBusy(false);}}
+  useEffect(()=>{if(kind!=="split")return;let alive=true;(async()=>{try{
+    const [d,f]=await Promise.all([api("/transactions/"+encodeURIComponent(t.transaction_id)+"/shares"),api("/friends")]);
+    if(!alive)return;setDetails(d);setFriends(f.friends||[]);setSelected(d.shares.map(s=>s.person));setIncludeMe(d.includeMe);
+    setMethod(d.exists?"amount":"equal");setValues(Object.fromEntries([["me",String(d.yourShare)],...d.shares.map(s=>["friend:"+s.person.toLowerCase(),String(s.owed_amount)])]));
+    }catch(e){if(alive)setError(e.message);}finally{if(alive)setLoading(false);}})();return()=>{alive=false;};},[kind,api,t]);
+  function toggle(name){setSelected(old=>old.some(n=>n.toLowerCase()===name.toLowerCase())?old.filter(n=>n.toLowerCase()!==name.toLowerCase()):[...old,name]);}
+  const participants=[...(includeMe?[{id:"me",name:"My share"}]:[]),...selected.map(name=>({id:"friend:"+name.toLowerCase(),name}))];
+  let allocation=[],splitError="";
+  if(kind==="split"&&details)try{if(!selected.length)throw Error("Choose at least one friend.");allocation=splitAmounts(Math.round(Number(details.total)*100),participants.length,method,participants.map(p=>values[p.id]??""));}catch(e){splitError=e.message;}
+  const path=t?"/transactions/"+encodeURIComponent(t.transaction_id):"";
+  if(kind==="detail")return <Dialog title="Transaction details" sub={dateLabel(t.occurred_at)} close={close} busy={busy}>
+    <View style={S.hero}><Txt style={S.heroLabel}>{t.person}</Txt><Txt style={S.heroAmount}>{money(t.amount)}</Txt>{t.type==="DEBIT"&&<Txt style={S.heroLabel}>Personal share: {money(personal(t))}</Txt>}</View>
+    <Field label="Reason" value={reason} onChangeText={setReason} placeholder="What was this for?"/>
+    {t.type==="DEBIT"&&<><Txt style={S.label}>Category</Txt><View style={S.chips}>{categories.map(c=><Chip key={c} title={c} selected={category===c} onPress={()=>setCategory(c)}/>)}</View></>}
+    <ErrorLine text={error}/>
+    <Button title={busy?"Saving…":"Save details"} disabled={busy||(!reason.trim()&&!category)} onPress={()=>run(async()=>{if(reason.trim()&&reason.trim()!==t.reason)await api(path+"/reason","PATCH",{reason:reason.trim()});if(category&&category!==t.category)await api(path+"/category","PATCH",{category});},"Transaction updated.")}/>
+    {t.type==="DEBIT"&&<Button secondary title={Number(t.friends_share)>0?"View or edit split":"Split expense"} icon="people-outline" disabled={busy} onPress={()=>setSheet({kind:"split",t})}/>}
+  </Dialog>;
+  if(kind==="split")return <Dialog title="Split expense" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
+    {loading?<ActivityIndicator color={C.accent}/>:!details?<ErrorLine text={error}/>:<>
+      {details.exists&&<Card style={{gap:6}}><Txt style={S.label}>Saved allocation</Txt><Txt>My share: {money(details.yourShare)}</Txt>{details.shares.map(s=><Txt key={s.id}>{s.person}: {money(s.owed_amount)}</Txt>)}</Card>}
+      {!details.canEdit?<Txt style={S.error}>A participant has recorded repayments. This split is protected from editing.</Txt>:<>
+        <Txt style={S.label}>Who's sharing?</Txt>
+        <View style={S.chips}>{[...new Set([...friends,...selected])].map(f=><Chip key={f} title={f} selected={selected.includes(f)} onPress={()=>toggle(f)}/>)}</View>
+        <View style={S.row}><View style={{flex:1}}><Field placeholder="Add friend by name" value={newName} onChangeText={setNewName}/></View><Button secondary title="Add" onPress={()=>{const n=newName.trim();if(!n||n.includes(",")||n.length>120){setError("Enter a valid name without commas.");return;}const saved=friends.find(f=>f.toLowerCase()===n.toLowerCase())||n;if(!selected.some(f=>f.toLowerCase()===saved.toLowerCase()))setSelected(old=>[...old,saved]);setNewName("");setError("");}}/></View>
+        <View style={S.row}><Txt style={[S.label,{flex:1}]}>Include myself</Txt><Switch value={includeMe} onValueChange={setIncludeMe} trackColor={{true:C.accent}}/></View>
+        <View style={S.chips}>{[["equal","Equal"],["amount","Exact amounts"],["percent","Percentages"]].map(([m,label])=><Chip key={m} title={label} selected={m===method} onPress={()=>{if(m!==method){setMethod(m);setValues({});}}}/>)}</View>
+        {method!=="equal"&&participants.map(p=><Field key={p.id} label={p.name+(method==="amount"?" (₹)":" (%)")} value={values[p.id]||""} keyboardType="decimal-pad" onChangeText={v=>setValues(old=>({...old,[p.id]:v}))}/>)}
+        {splitError?<Txt style={S.muted}>{splitError}</Txt>:<Card style={{backgroundColor:C.accentSoft,gap:8}}>{participants.map((p,i)=><View style={S.row} key={p.id}><Txt style={{flex:1}}>{p.name}</Txt><Txt style={S.label}>{money(allocation[i]/100)}</Txt></View>)}</Card>}
+        <ErrorLine text={error}/>
+        <Button title={busy?"Saving…":details.exists?"Save changes":"Save split"} disabled={busy||!!splitError} onPress={()=>run(()=>api(path+"/shares","POST",{friends:selected,includeMe,method,allocations:participants.map(p=>values[p.id]??""),edit:details.exists,version:details.version}),"Expense split saved.")}/>
+      </>}
+    </>}
+  </Dialog>;
+  if(kind==="repay")return <Dialog title="Record repayment" sub={b.person+" owes "+money(b.balance)} close={close} busy={busy}>
+    <Field label="Amount received (₹)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad"/>
+    <Field label="Note (optional)" value={note} onChangeText={setNote}/><ErrorLine text={error}/>
+    {confirm&&<Txt style={S.muted}>Confirm this is a repayment that has not already been recorded.</Txt>}
+    <Button title={busy?"Saving…":confirm?"Confirm repayment":"Review repayment"} disabled={busy||!validAmount(amount)||Number(amount)>Number(b.balance)} onPress={()=>confirm?run(()=>api("/settlements","POST",{person:b.person,amount,note}),"Repayment recorded."):setConfirm(true)}/>
+  </Dialog>;
+  if(kind==="match")return <Dialog title="Confirm repayment" sub={r.person+" · "+money(r.amount)} close={close} busy={busy}>
+    <Txt>{id?"Link this credit to the existing manually recorded repayment. Your friend’s balance will not decrease again.":"Only confirm if this incoming payment was actually a repayment. This will reduce the outstanding balance."}</Txt>
+    <Txt style={S.muted}>{dateLabel(r.occurred_at)}</Txt><ErrorLine text={error}/>
+    <Button title={busy?"Saving…":id?"Link existing repayment":"Confirm repayment"} disabled={busy} onPress={()=>run(()=>api("/repayment-matches","POST",{transactionId:r.transaction_id,person:r.person,settlementId:id}),"Repayment confirmed.")}/>
+  </Dialog>;
+  if(kind==="undo")return <Dialog title="Undo recorded repayment?" sub={b.person} close={close} busy={busy}>
+    <Txt>This removes the last recorded repayment and restores the outstanding balance.</Txt><ErrorLine text={error}/>
+    <Button danger title={busy?"Removing…":"Confirm undo"} disabled={busy} onPress={()=>run(()=>api("/settlements/"+encodeURIComponent(b.id),"DELETE"),"Repayment undone.")}/>
+  </Dialog>;
+  return <Dialog title={b.category+" budget"} sub={monthName(month)+" · "+money(b.spent)+" spent"} close={close} busy={busy}>
+    <Field label="Monthly spending limit (₹)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad"/><ErrorLine text={error}/>
+    <Button title={busy?"Saving…":"Save budget"} disabled={busy||!validAmount(amount)} onPress={()=>run(()=>api("/budgets","PUT",{month,category:b.category,budgetLimit:amount}),"Budget saved.")}/>
+    {!!b.budget_limit&&<Button secondary title={remove?"Confirm remove limit":"Remove limit"} disabled={busy} onPress={()=>remove?run(()=>api("/budgets?month="+month+"&category="+encodeURIComponent(b.category),"DELETE"),"Budget removed."):setRemove(true)}/>}
+  </Dialog>;
+}
+
+const S=StyleSheet.create({
+  root:{flex:1,backgroundColor:C.bg},
+  shell:{flex:1},text:{color:C.ink,fontSize:15,lineHeight:21},muted:{fontSize:13,color:C.muted,lineHeight:18},
+  label:{fontWeight:"600",fontSize:14,color:C.ink},h1:{fontSize:29,fontWeight:"800",lineHeight:36,letterSpacing:-.9},h2:{fontSize:20,fontWeight:"700",lineHeight:27,letterSpacing:-.3},
+  h3:{fontSize:16,fontWeight:"700",lineHeight:22},link:{color:C.accent,fontWeight:"700",fontSize:14},
+  row:{flexDirection:"row",alignItems:"center",gap:10},sectionHead:{flexDirection:"row",alignItems:"center",gap:12},
+  card:{backgroundColor:C.card,borderWidth:1,borderColor:C.line,borderRadius:22,padding:18},content:{padding:16,paddingBottom:30,gap:14},
+  top:{flexDirection:"row",alignItems:"center",paddingHorizontal:18,paddingTop:17,paddingBottom:8,gap:12},
+  button:{minHeight:49,paddingHorizontal:16,paddingVertical:13,borderRadius:24,backgroundColor:C.accent,flexDirection:"row",gap:8,alignItems:"center",justifyContent:"center"},
+  secondary:{backgroundColor:C.accentSoft,borderWidth:1,borderColor:"#315D46"},danger:{backgroundColor:C.danger},
+  chip:{borderRadius:20,paddingVertical:8,paddingHorizontal:12,backgroundColor:C.card,borderWidth:1,borderColor:C.line},chipOn:{backgroundColor:C.accent,borderColor:C.accent},
+  chips:{flexDirection:"row",flexWrap:"wrap",gap:7},input:{minHeight:48,backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:17,paddingHorizontal:14,paddingVertical:11,fontSize:15,color:C.ink},
+  iconButton:{width:43,height:43,borderRadius:22,backgroundColor:C.card,borderColor:C.line,borderWidth:1,alignItems:"center",justifyContent:"center"},
+  avatar:{width:43,height:43,backgroundColor:C.accentSoft,borderRadius:15,alignItems:"center",justifyContent:"center"},
+  tx:{minHeight:72,paddingHorizontal:14,paddingVertical:13,borderBottomWidth:1,borderColor:C.line,flexDirection:"row",alignItems:"center",gap:10},
+  hero:{backgroundColor:C.dark,borderRadius:25,padding:23,gap:15,borderWidth:1,borderColor:"#28533E",overflow:"hidden"},
+  heroGlow:{position:"absolute",right:-80,top:-100,width:230,height:230,borderRadius:115,backgroundColor:"#183D30"},
+  heroGlowSmall:{position:"absolute",right:-47,top:-69,width:150,height:150,borderWidth:1,borderColor:"#36795B",borderRadius:75},
+  heroIcon:{width:38,height:38,borderRadius:19,alignItems:"center",justifyContent:"center",backgroundColor:"#1B4936"},
+  reviewRow:{flexDirection:"row",alignItems:"center",gap:12,borderRadius:19,borderWidth:1,borderColor:"#294D3C",backgroundColor:C.card,padding:14},heroAmount:{color:C.white,fontWeight:"800",fontSize:34,lineHeight:43,letterSpacing:-.9},
+  heroLabel:{fontSize:13,color:"#A9CBB9"},heroValue:{fontSize:18,color:C.white,fontWeight:"700"},heroDivider:{height:1,backgroundColor:"#2B503F"},
+  track:{height:8,backgroundColor:"#25352F",borderRadius:8,overflow:"hidden"},fill:{height:8,borderRadius:8,backgroundColor:C.accent},
+  nav:{backgroundColor:"#111A16",borderColor:C.line,padding:8},sidebar:{width:225,borderRightWidth:1,paddingTop:20,gap:7},
+  bottomNav:{flexDirection:"row",borderTopWidth:1,paddingBottom:Platform.OS==="android"?12:8,justifyContent:"space-between",gap:3},
+  navItem:{flex:1,minWidth:0,minHeight:58,justifyContent:"center",alignItems:"center",gap:3,borderRadius:18},
+  sideItem:{flexDirection:"row",gap:12,minHeight:49,paddingHorizontal:12,alignItems:"center",borderRadius:16},
+  brandMark:{width:47,height:47,backgroundColor:C.accent,borderRadius:15,alignItems:"center",justifyContent:"center"},
+  loginWrap:{flex:1,justifyContent:"center",alignItems:"center",padding:20},
+  overlay:{flex:1,backgroundColor:"rgba(0,0,0,.75)",justifyContent:"center",alignItems:"center",padding:16},
+  dialog:{backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:26,padding:20,width:"100%",maxWidth:540,maxHeight:"91%",gap:16},
+  error:{color:C.red,fontSize:13,lineHeight:18,flexShrink:1},banner:{flexDirection:"row",alignItems:"center",gap:10,backgroundColor:"#391F20",marginHorizontal:16,padding:12,borderRadius:12}
+});

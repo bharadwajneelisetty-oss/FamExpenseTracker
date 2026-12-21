@@ -1,0 +1,9 @@
+{
+  "schedules": {
+    "gmail-sync": {
+      "schedule": "*/15 * * * *",
+      "path": "/sync",
+      "requestMethod": "POST"
+    }
+  }
+}

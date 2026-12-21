@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "FamExpenseTracker",
+    "slug": "famexpense-tracker",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/famexpense-icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.bharadwaj.famexpensetracker",
+      "icon": "./assets/famexpense-icon.png",
+      "googleServicesFile": "./google-services.json"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-font",
+      "expo-notifications"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "83c790e2-5687-4b99-aff7-74d0af26eb0e"
+      }
+    }
+  }
+}
