@@ -69,3 +69,9 @@ Not affiliated with or endorsed by FamApp.
 
 Developed with AI-assisted programming and manual testing
 by Neelisetty Venkata Sai Bharadwaj.
+
+## Live Application
+
+[Open FamExpenseTracker](https://famexpense-tracker.vercel.app)
+
+Personal application. Access key required.
