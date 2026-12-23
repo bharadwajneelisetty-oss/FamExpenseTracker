@@ -68,7 +68,7 @@ function TxRow({item,onPress}){
     <View style={[S.avatar,{backgroundColor:debit?C.accentSoft:C.mint}]}><Icon name={debit?(icons[item.category]||"card-outline"):"arrow-down-outline"} color={debit?C.accent:C.green}/></View>
     <View style={{flex:1,minWidth:0,gap:3}}>
       <Txt numberOfLines={1} style={S.label}>{item.reason||item.person||"Transaction"}</Txt>
-      <Txt numberOfLines={1} style={S.muted}>{item.category||(debit?"Uncategorized":"Received")} · {dateLabel(item.occurred_at)}</Txt>
+      <Txt numberOfLines={1} style={S.muted}>{item.hidden?"Hidden · ":""}{item.category||(debit?"Uncategorized":"Received")} · {dateLabel(item.occurred_at)}</Txt>
     </View>
     <View style={{alignItems:"flex-end",gap:3,maxWidth:"44%"}}>
       <Txt style={{fontWeight:"700",color:debit?C.ink:C.green}}>{debit?"−":"+"}{money(item.amount)}</Txt>
@@ -159,7 +159,10 @@ function Connected({base,session,logout}){
   const spending=monthly.filter(t=>t.type==="DEBIT"),paid=sum(spending,t=>t.amount),mine=sum(spending,personal),
     received=sum(monthly.filter(t=>t.type==="CREDIT"),t=>t.amount),owed=sum(balances,b=>Math.max(0,Number(b.balance)));
   const totals=Object.entries(spending.reduce((acc,t)=>{const k=t.category||"Uncategorized";acc[k]=(acc[k]||0)+personal(t);return acc;},{})).sort((a,b)=>b[1]-a[1]);
+  const normalActivity=monthly.filter(t=>!t.hidden);
+  const review=normalActivity.filter(t=>t.type==="DEBIT"&&!t.reason?.trim());
   const visible=monthly.filter(t=>{
+    if(filter==="Hidden"?!t.hidden:t.hidden)return false;
     if(filter==="Paid"&&t.type!=="DEBIT"||filter==="Received"&&t.type!=="CREDIT"||filter==="Needs reason"&&(t.type!=="DEBIT"||t.reason?.trim()))return false;
     return [t.person,t.reason,t.category,t.amount,t.transaction_id,dateLabel(t.occurred_at)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()));
   });
@@ -170,6 +173,12 @@ function Connected({base,session,logout}){
       if(result?.id)setLastSettlement({id:result.id,person:source.b?.person||source.r?.person});
     }
     if(source.kind==="undo")setLastSettlement(null);
+    if(source.kind==="visibility"){
+      setTx(old=>old.map(t=>t.transaction_id===result.transaction_id?{...t,hidden:result.hidden}:t));
+    }
+    if(source.kind==="delete"){
+      setTx(old=>old.filter(t=>t.transaction_id!==result.deleted));
+    }
     setSheet(null);setNotice(text);refresh();if(page==="Budgets")loadBudget();
   }
   const top=<View style={S.top}>{!wide&&<BrandMark size={43}/>}<View style={{flex:1}}><Txt style={S.muted}>{page==="Overview"?"FamApp transactions":"Your expense tracker"}</Txt><Txt style={S.h1}>{page==="Overview"?"Your finances":page}</Txt></View>
@@ -189,9 +198,9 @@ function Connected({base,session,logout}){
       <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="arrow-down-circle-outline"/><Txt style={S.muted}>Cash received</Txt></View><Txt style={S.h2}>{money(received)}</Txt></Card>
       <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="people-outline"/><Txt style={S.muted}>Total friends owe you · All time</Txt></View><Txt style={S.h2}>{money(owed)}</Txt></Card>
     </View>
-    {spending.some(t=>!t.reason?.trim())&&<Pressable accessibilityRole="button" onPress={()=>{setFilter("Needs reason");setSearch("");navigate("Transactions");}} style={S.reviewRow}>
+    {review.length>0&&<Pressable accessibilityRole="button" onPress={()=>{setFilter("Needs reason");setSearch("");navigate("Transactions");}} style={S.reviewRow}>
       <View style={S.avatar}><Icon name="receipt-outline"/></View>
-      <View style={{flex:1}}><Txt style={S.label}>Review expenses</Txt><Txt style={S.muted}>{spending.filter(t=>!t.reason?.trim()).length} payments without a reason</Txt></View>
+      <View style={{flex:1}}><Txt style={S.label}>Review expenses</Txt><Txt style={S.muted}>{review.length} payments without a reason</Txt></View>
       <Icon name="chevron-forward" size={18}/>
     </Pressable>}
     <Card style={{gap:16}}><Heading title="Spending breakdown" sub="Your actual share by category"/>
@@ -199,9 +208,9 @@ function Connected({base,session,logout}){
         <View style={S.track}><View style={[S.fill,{width:Math.min(100,mine?100*v/mine:0)+"%",backgroundColor:[C.accent,"#73C8A6","#4A9A83","#68887D"][i%4]}]}/></View></View>)
         :<Txt style={S.muted}>No personal expenses this period.</Txt>}
     </Card>
-    <Card style={{padding:0,overflow:"hidden"}}><View style={{padding:16}}><Heading title="Recent activity" action="View all" onPress={()=>navigate("Transactions")}/></View>
-      {monthly.slice(0,6).map(t=><TxRow key={t.transaction_id} item={t} onPress={openTx}/>)}
-      {!monthly.length&&<View style={{padding:18}}><Txt style={S.muted}>No transactions this month.</Txt></View>}
+    <Card style={{padding:0,overflow:"hidden"}}><View style={{padding:16}}><Heading title="Recent activity" action="View all" onPress={()=>{setFilter("All");setSearch("");navigate("Transactions");}}/></View>
+      {normalActivity.slice(0,6).map(t=><TxRow key={t.transaction_id} item={t} onPress={openTx}/>)}
+      {!normalActivity.length&&<View style={{padding:18}}><Txt style={S.muted}>No visible transactions this month.</Txt></View>}
     </Card>
   </View>;}
   function transactions(){return <FlatList style={[{flex:1},web&&{minHeight:0}]} data={visible} keyExtractor={t=>String(t.transaction_id)}
@@ -209,11 +218,12 @@ function Connected({base,session,logout}){
     ListHeaderComponent={<View style={{gap:13,marginBottom:8}}>
       <Period month={month} setMonth={setMonth} all/>
       <Field placeholder="Search names, amounts, categories…" value={search} onChangeText={setSearch}/>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
-      <Txt style={S.muted}>{visible.length} transactions</Txt>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason","Hidden"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
+      <Txt style={S.muted}>{visible.length} {filter==="Hidden"?"hidden ":""}transactions</Txt>
+      {filter==="Hidden"&&<Txt style={S.muted}>Hidden payments still count toward totals and balances. Tap one to restore it.</Txt>}
     </View>}
     renderItem={({item})=><View style={{backgroundColor:C.card}}><TxRow item={item} onPress={openTx}/></View>}
-    ListEmptyComponent={<Empty icon="search-outline" title="No transactions found" body="Try another search or month."/>}/>;}
+    ListEmptyComponent={<Empty icon="search-outline" title={filter==="Hidden"?"No hidden transactions":"No transactions found"} body="Try another search or month."/>}/>;}
   function friendsPage(){return <View style={{gap:15}}>
     <View style={S.hero}><Txt style={S.heroLabel}>Outstanding from friends · All time</Txt><Txt style={S.heroAmount}>{money(owed)}</Txt></View>
     <Heading title="Friend balances" sub="Recorded repayments are reflected here."/>
@@ -311,6 +321,23 @@ function Editor({sheet,setSheet,api,month,after}){
     <ErrorLine text={error}/>
     <Button title={busy?"Saving…":"Save details"} disabled={busy||(!reason.trim()&&!category)} onPress={()=>run(async()=>{if(reason.trim()&&reason.trim()!==t.reason)await api(path+"/reason","PATCH",{reason:reason.trim()});if(category&&category!==t.category)await api(path+"/category","PATCH",{category});},"Transaction updated.")}/>
     {t.type==="DEBIT"&&<Button secondary title={Number(t.friends_share)>0?"View or edit split":"Split expense"} icon="people-outline" disabled={busy} onPress={()=>setSheet({kind:"split",t})}/>}
+    <View style={{borderTopWidth:1,borderTopColor:C.line,paddingTop:12,gap:10}}>
+      <Button secondary title={t.hidden?"Unhide transaction":"Hide transaction"} icon={t.hidden?"eye-outline":"eye-off-outline"} disabled={busy} onPress={()=>setSheet({kind:"visibility",t})}/>
+      <Button danger title="Delete transaction" icon="trash-outline" disabled={busy} onPress={()=>setSheet({kind:"delete",t})}/>
+    </View>
+  </Dialog>;
+  if(kind==="visibility")return <Dialog title={t.hidden?"Unhide transaction?":"Hide transaction?"} sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
+    <Txt>{t.hidden?"This payment will appear in your regular transaction history again.":"This removes the payment from regular activity and review lists. It still counts toward spending, budgets and friend balances. Find it anytime in Transactions → Hidden."}</Txt>
+    <ErrorLine text={error}/>
+    <Button title={busy?"Saving…":t.hidden?"Unhide":"Hide transaction"} icon={t.hidden?"eye-outline":"eye-off-outline"} disabled={busy} onPress={()=>run(()=>api(path+"/visibility","PATCH",{hidden:!t.hidden}),t.hidden?"Transaction restored.":"Transaction hidden. Find it in the Hidden filter.")}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
+  </Dialog>;
+  if(kind==="delete")return <Dialog title="Delete transaction?" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
+    <Txt>This permanently removes this payment, its notes and any unpaid split from your tracker and recalculates your totals. It will not be imported again from Gmail. No bank payment or email will be changed.</Txt>
+    <Txt style={S.error}>This cannot be undone. To keep your financial records, hide the transaction instead.</Txt>
+    <ErrorLine text={error}/>
+    <Button danger title={busy?"Deleting…":"Delete permanently"} icon="trash-outline" disabled={busy} onPress={()=>run(()=>api(path,"DELETE"),"Transaction deleted.")}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
   </Dialog>;
   if(kind==="split")return <Dialog title="Split expense" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
     {loading?<ActivityIndicator color={C.accent}/>:!details?<ErrorLine text={error}/>:<>
@@ -382,3 +409,4 @@ const S=StyleSheet.create({
   dialog:{backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:26,padding:20,width:"100%",maxWidth:540,maxHeight:"91%",gap:16},
   error:{color:C.red,fontSize:13,lineHeight:18,flexShrink:1},banner:{flexDirection:"row",alignItems:"center",gap:10,backgroundColor:"#391F20",marginHorizontal:16,padding:12,borderRadius:12}
 });
+
