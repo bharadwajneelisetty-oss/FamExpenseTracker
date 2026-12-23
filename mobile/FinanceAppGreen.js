@@ -1,6 +1,6 @@
 import React,{useState,useEffect,useMemo,useRef,useCallback} from "react";
 import {Image,View,Text,TextInput,Pressable,ScrollView,FlatList,Modal,Switch,
-  ActivityIndicator,StyleSheet,Platform,StatusBar,useWindowDimensions} from "react-native";
+  ActivityIndicator,StyleSheet,Platform,StatusBar,AppState,useWindowDimensions} from "react-native";
 import * as SecureStore from "expo-secure-store";
 import Constants from "expo-constants";
 import {Ionicons} from "@expo/vector-icons";
@@ -85,11 +85,11 @@ function Dialog({title,sub,close,busy,children}){
     </View></View>
   </Modal>;
 }
-async function request(base,key,path,method="GET",body){
-  const res=await fetch(base+path,{method,headers:{"x-dev-key":key,"Content-Type":"application/json"},
+async function request(base,key,path,method="GET",body,hiddenToken){
+  const res=await fetch(base+path,{method,headers:{"x-dev-key":key,"Content-Type":"application/json",...(hiddenToken?{"x-hidden-token":hiddenToken}:{})},
     ...(body===undefined?{}:{body:JSON.stringify(body)})});
   const raw=await res.text();let data;try{data=JSON.parse(raw);}catch{data={message:raw};}
-  if(!res.ok)throw Error(data.message||"Request failed ("+res.status+")");
+  if(!res.ok){const e=Error(data.message||"Request failed ("+res.status+")");e.status=res.status;throw e;}
   return data;
 }
 
@@ -103,7 +103,7 @@ export default function FinanceApp({nativeApi}){
     try{const data=await request(base,clean,"/transactions");
       if(!Array.isArray(data.transactions))throw Error("Unexpected backend response.");
       if(!web){try{await SecureStore.setItemAsync("mobile_dev_key",clean);}catch{}}
-      setSession({key:clean,initial:data.transactions});setKey("");
+      setSession({key:clean,initial:data.transactions,hiddenSummary:data.hiddenSummary||[]});setKey("");
     }catch(e){setError(e.message==="Network request failed"?"Cannot reach your backend. Check that it is running and your phone is connected.":e.message);}
     finally{signing.current=false;setLoading(false);}
   }
@@ -126,13 +126,15 @@ export default function FinanceApp({nativeApi}){
 function Connected({base,session,logout}){
   const {width}=useWindowDimensions(),wide=width>=850;
   const [page,setPage]=useState("Overview"),[month,setMonth]=useState(monthOf(new Date()));
-  const [tx,setTx]=useState(session.initial),[balances,setBalances]=useState([]),[matches,setMatches]=useState([]),
+  const [tx,setTx]=useState(session.initial),[hiddenSummary,setHiddenSummary]=useState(session.hiddenSummary),[balances,setBalances]=useState([]),[matches,setMatches]=useState([]),
     [budget,setBudget]=useState([]),[budgetMonth,setBudgetMonth]=useState(monthOf(new Date()));
   const [search,setSearch]=useState(""),[filter,setFilter]=useState("All"),[busy,setBusy]=useState(false),
     [error,setError]=useState(""),[notice,setNotice]=useState(""),[sheet,setSheet]=useState(null),[lastSync,setLastSync]=useState(new Date()),[lastSettlement,setLastSettlement]=useState(null);
+  const [vaultOpen,setVaultOpen]=useState(false);
+  const closeVault=useCallback(()=>setVaultOpen(false),[]);
   const syncing=useRef(false),requestId=useRef(0),budgetRequest=useRef(0);
   const knownIds=useRef(new Set(session.initial.map(t=>t.transaction_id)));
-  const api=useCallback((path,method,body)=>request(base,session.key,path,method,body),[base,session.key]);
+  const api=useCallback((path,method,body,hiddenToken)=>request(base,session.key,path,method,body,hiddenToken),[base,session.key]);
   const refresh=useCallback(async()=>{
     const id=++requestId.current;
     const jobs=await Promise.allSettled([api("/transactions"),api("/balances"),api("/repayment-matches")]);
@@ -142,7 +144,7 @@ function Connected({base,session,logout}){
       const added=next.filter(t=>t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
       knownIds.current=new Set(next.map(t=>t.transaction_id));
       if(added.length)setNotice(added.length+" new expense"+(added.length===1?"":"s")+" to review in Transactions.");
-      setTx(next);setLastSync(new Date());
+      setTx(next);setHiddenSummary(jobs[0].value.hiddenSummary||[]);setLastSync(new Date());
     }
     if(jobs[1].status==="fulfilled")setBalances(jobs[1].value.balances||[]);
     if(jobs[2].status==="fulfilled")setMatches(jobs[2].value.matches||[]);
@@ -156,13 +158,14 @@ function Connected({base,session,logout}){
   useEffect(()=>{if(page==="Budgets")loadBudget();},[page,loadBudget,tx]);
   async function sync(){if(syncing.current)return;syncing.current=true;setBusy(true);setNotice("");try{const r=await api("/sync","POST");await refresh();setNotice("Synced · "+r.inserted+" new transactions");}catch(e){setError(e.message);}finally{syncing.current=false;setBusy(false);}}
   const monthly=useMemo(()=>tx.filter(t=>month==="all"||monthOf(t.occurred_at)===month),[tx,month]);
-  const spending=monthly.filter(t=>t.type==="DEBIT"),paid=sum(spending,t=>t.amount),mine=sum(spending,personal),
-    received=sum(monthly.filter(t=>t.type==="CREDIT"),t=>t.amount),owed=sum(balances,b=>Math.max(0,Number(b.balance)));
+  const totalsRows=[...monthly,...hiddenSummary.filter(t=>month==="all"||t.month===month)];
+  const spending=totalsRows.filter(t=>t.type==="DEBIT"),paid=sum(spending,t=>t.amount),mine=sum(spending,personal),
+    received=sum(totalsRows.filter(t=>t.type==="CREDIT"),t=>t.amount),owed=sum(balances,b=>Math.max(0,Number(b.balance)));
   const totals=Object.entries(spending.reduce((acc,t)=>{const k=t.category||"Uncategorized";acc[k]=(acc[k]||0)+personal(t);return acc;},{})).sort((a,b)=>b[1]-a[1]);
   const normalActivity=monthly.filter(t=>!t.hidden);
   const review=normalActivity.filter(t=>t.type==="DEBIT"&&!t.reason?.trim());
   const visible=monthly.filter(t=>{
-    if(filter==="Hidden"?!t.hidden:t.hidden)return false;
+    if(t.hidden)return false;
     if(filter==="Paid"&&t.type!=="DEBIT"||filter==="Received"&&t.type!=="CREDIT"||filter==="Needs reason"&&(t.type!=="DEBIT"||t.reason?.trim()))return false;
     return [t.person,t.reason,t.category,t.amount,t.transaction_id,dateLabel(t.occurred_at)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()));
   });
@@ -174,7 +177,11 @@ function Connected({base,session,logout}){
     }
     if(source.kind==="undo")setLastSettlement(null);
     if(source.kind==="visibility"){
-      setTx(old=>old.map(t=>t.transaction_id===result.transaction_id?{...t,hidden:result.hidden}:t));
+      setTx(old=>old.filter(t=>t.transaction_id!==result.transaction_id));
+      if(result.hidden&&source.t){
+        const t=source.t;
+        setHiddenSummary(old=>[...old,{month:monthOf(t.occurred_at),type:t.type,category:t.category,amount:Number(t.amount),personal_amount:personal(t)}]);
+      }
     }
     if(source.kind==="delete"){
       setTx(old=>old.filter(t=>t.transaction_id!==result.deleted));
@@ -218,12 +225,11 @@ function Connected({base,session,logout}){
     ListHeaderComponent={<View style={{gap:13,marginBottom:8}}>
       <Period month={month} setMonth={setMonth} all/>
       <Field placeholder="Search names, amounts, categories…" value={search} onChangeText={setSearch}/>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason","Hidden"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
-      <Txt style={S.muted}>{visible.length} {filter==="Hidden"?"hidden ":""}transactions</Txt>
-      {filter==="Hidden"&&<Txt style={S.muted}>Hidden payments still count toward totals and balances. Tap one to restore it.</Txt>}
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
+      <Txt style={S.muted}>{visible.length} transactions</Txt>
     </View>}
     renderItem={({item})=><View style={{backgroundColor:C.card}}><TxRow item={item} onPress={openTx}/></View>}
-    ListEmptyComponent={<Empty icon="search-outline" title={filter==="Hidden"?"No hidden transactions":"No transactions found"} body="Try another search or month."/>}/>;}
+    ListEmptyComponent={<Empty icon="search-outline" title="No transactions found" body="Try another search or month."/>}/>;}
   function friendsPage(){return <View style={{gap:15}}>
     <View style={S.hero}><Txt style={S.heroLabel}>Outstanding from friends · All time</Txt><Txt style={S.heroAmount}>{money(owed)}</Txt></View>
     <Heading title="Friend balances" sub="Recorded repayments are reflected here."/>
@@ -270,6 +276,8 @@ function Connected({base,session,logout}){
       <Button title={busy?"Working…":"Sync FamApp emails"} icon="sync-outline" disabled={busy} onPress={sync}/></Card>
     <Card style={{gap:12}}><Heading title="Notifications" sub={web?"Manage alerts for your registered Android device.":"Real background alerts need an Android build and FCM credentials."}/>
       {!web&&<Button title="Enable Android notifications" disabled={busy} onPress={()=>push(true)}/>}<Button secondary title="Disable registered notifications" disabled={busy} onPress={()=>push(false)}/></Card>
+    <Card style={{gap:12}}><Heading title="Privacy" sub="Keep selected payments out of regular activity."/>
+      <Button secondary title="Hidden payments" icon="lock-closed-outline" onPress={()=>setVaultOpen(true)}/></Card>
     <Card style={{gap:12}}><Heading title="Access" sub="Disconnect this device without deleting your data."/><Button title="Disconnect" danger onPress={logout}/></Card>
   </View>;}
   const menu=<View style={[S.nav,wide?S.sidebar:S.bottomNav]}>
@@ -287,9 +295,92 @@ function Connected({base,session,logout}){
         {page==="Overview"?overview():page==="Friends"?friendsPage():page==="Budgets"?budgetsPage():settings()}
       </ScrollView>}
     </View>{!wide&&menu}
+    {vaultOpen&&<HiddenVault api={api} close={closeVault} changed={(message,id)=>{knownIds.current.add(id);setNotice(message);refresh();}}/>}
     {!!sheet&&<Editor key={sheet.kind+String(sheet.t?.transaction_id||sheet.b?.category||sheet.b?.person||sheet.r?.transaction_id||"")}
       sheet={sheet} setSheet={setSheet} api={api} month={budgetMonth} after={after}/>}
   </View>;
+}
+
+function HiddenVault({api,close,changed}){
+  const [configured,setConfigured]=useState(null),[password,setPassword]=useState(""),[confirm,setConfirm]=useState(""),
+    [token,setToken]=useState(""),[expiresAt,setExpiresAt]=useState(0),[items,setItems]=useState([]),
+    [selected,setSelected]=useState(null),[confirmDelete,setConfirmDelete]=useState(false),[search,setSearch]=useState(""),
+    [busy,setBusy]=useState(false),[error,setError]=useState("");
+  const lock=useRef(false),alive=useRef(true);
+  useEffect(()=>{
+    alive.current=true;
+    api("/hidden/status").then(r=>{if(alive.current)setConfigured(r.configured);}).catch(e=>{if(alive.current)setError(e.message);});
+    const sub=AppState.addEventListener("change",state=>{if(state!=="active")close();});
+    const onVisibility=()=>{if(document.hidden)close();};
+    if(web&&typeof document!=="undefined")document.addEventListener("visibilitychange",onVisibility);
+    return ()=>{alive.current=false;sub.remove();if(web&&typeof document!=="undefined")document.removeEventListener("visibilitychange",onVisibility);};
+  },[api,close]);
+  useEffect(()=>{
+    if(!expiresAt)return;
+    const timer=setTimeout(close,Math.max(0,expiresAt-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[expiresAt,close]);
+  async function unlock(){
+    if(lock.current)return;
+    if(configured===false&&(password.length<8||password!==confirm)){
+      setError("Use at least 8 characters and confirm the same password.");return;
+    }
+    lock.current=true;setBusy(true);setError("");
+    try{
+      if(configured===false){await api("/hidden/setup","POST",{password});if(alive.current)setConfigured(true);}
+      const r=await api("/hidden/unlock","POST",{password});
+      const list=await api("/hidden/transactions","GET",undefined,r.token);
+      if(!alive.current)return;
+      setItems(list.transactions||[]);setToken(r.token);setExpiresAt(r.expiresAt);
+    }catch(e){if(alive.current)setError(e.message);}
+    finally{lock.current=false;if(alive.current){setBusy(false);setPassword("");setConfirm("");}}
+  }
+  async function modify(remove){
+    if(lock.current||!selected)return;
+    lock.current=true;setBusy(true);setError("");
+    const id=selected.transaction_id;
+    try{
+      const path="/transactions/"+encodeURIComponent(id);
+      await api(remove?path:path+"/visibility",remove?"DELETE":"PATCH",remove?undefined:{hidden:false},token);
+      changed(remove?"Hidden transaction deleted.":"Transaction restored.",id);
+      if(!alive.current)return;
+      setItems(old=>old.filter(t=>t.transaction_id!==id));setSelected(null);setConfirmDelete(false);
+    }catch(e){if(alive.current){if(e.status===401){setToken("");setExpiresAt(0);setItems([]);setSelected(null);setConfirmDelete(false);setSearch("");}setError(e.message);}}
+    finally{lock.current=false;if(alive.current)setBusy(false);}
+  }
+  if(!token){
+    return <Dialog title="Hidden payments" sub={configured===false?"Create a separate password":"Locked · Private transaction history"} close={close} busy={busy}>
+      <View style={{alignItems:"center",gap:10,paddingVertical:8}}>
+        <View style={[S.avatar,{width:56,height:56,borderRadius:18}]}><Icon name="lock-closed-outline" size={27}/></View>
+        <Txt style={[S.muted,{textAlign:"center"}]}>{configured===false?"Choose a password you can remember. It cannot be recovered inside the app.":"Enter your hidden payments password to view your private history."}</Txt>
+      </View>
+      {configured===null?<>{error?<ErrorLine text={error}/>:<ActivityIndicator color={C.accent}/>}</>:<>
+        <Field label={configured?"Password":"New password (at least 8 characters)"} placeholder="Enter password" secureTextEntry autoCapitalize="none" autoCorrect={false} value={password} onChangeText={setPassword} editable={!busy}/>
+        {!configured&&<Field label="Confirm password" placeholder="Repeat password" secureTextEntry autoCapitalize="none" autoCorrect={false} value={confirm} onChangeText={setConfirm} editable={!busy}/>}
+        <ErrorLine text={error}/>
+        <Button title={busy?"Unlocking…":configured?"Unlock":"Set password and unlock"} icon="lock-open-outline" disabled={busy||!password||(!configured&&!confirm)} onPress={unlock}/>
+      </>}
+    </Dialog>;
+  }
+  return <Dialog title={selected?"Hidden transaction":"Hidden payments"} sub="Unlocked · locks automatically after 5 minutes" close={close} busy={busy}>
+    {selected?<>
+      <Button secondary title="Back to hidden payments" icon="chevron-back" disabled={busy} onPress={()=>{setSelected(null);setConfirmDelete(false);setError("");}}/>
+      <View style={S.hero}><Txt style={S.heroLabel}>{selected.person||"Transaction"}</Txt><Txt style={S.heroAmount}>{money(selected.amount)}</Txt><Txt style={S.heroLabel}>{dateLabel(selected.occurred_at)}</Txt></View>
+      <Card style={{gap:8}}><Txt style={S.muted}>Reason</Txt><Txt>{selected.reason||"Not added"}</Txt><Txt style={S.muted}>Category</Txt><Txt>{selected.category||"Uncategorized"}</Txt>{selected.type==="DEBIT"&&<Txt style={S.muted}>Personal share: {money(personal(selected))}</Txt>}</Card>
+      <ErrorLine text={error}/>
+      {!confirmDelete?<><Button title={busy?"Restoring…":"Unhide transaction"} icon="eye-outline" disabled={busy} onPress={()=>modify(false)}/><Button danger title="Delete transaction" icon="trash-outline" disabled={busy} onPress={()=>setConfirmDelete(true)}/></>:<>
+        <Txt style={S.error}>Permanently delete this payment and any unpaid split? This cannot be undone. Payments linked to repayments are protected.</Txt>
+        <Button danger title={busy?"Deleting…":"Delete permanently"} disabled={busy} onPress={()=>modify(true)}/>
+        <Button secondary title="Cancel" disabled={busy} onPress={()=>setConfirmDelete(false)}/>
+      </>}
+    </>:<>
+      <Field placeholder="Search hidden payments" value={search} onChangeText={setSearch}/>
+      <Txt style={S.muted}>Hidden payments still count toward totals and friend balances.</Txt>
+      {items.filter(t=>[t.person,t.reason,t.category,t.amount].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))).map(t=><TxRow key={t.transaction_id} item={t} onPress={setSelected}/>)}
+      {!items.length&&<Empty icon="eye-off-outline" title="No hidden payments" body="Hide a payment from its transaction details to find it here."/>}
+      <Button secondary title="Lock hidden payments" icon="lock-closed-outline" onPress={close}/>
+    </>}
+  </Dialog>;
 }
 
 function Editor({sheet,setSheet,api,month,after}){
@@ -327,9 +418,9 @@ function Editor({sheet,setSheet,api,month,after}){
     </View>
   </Dialog>;
   if(kind==="visibility")return <Dialog title={t.hidden?"Unhide transaction?":"Hide transaction?"} sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
-    <Txt>{t.hidden?"This payment will appear in your regular transaction history again.":"This removes the payment from regular activity and review lists. It still counts toward spending, budgets and friend balances. Find it anytime in Transactions → Hidden."}</Txt>
+    <Txt>{t.hidden?"This payment will appear in your regular transaction history again.":"This removes the payment from regular activity and review lists. It still counts toward spending, budgets and friend balances. Find it anytime in Settings → Hidden payments."}</Txt>
     <ErrorLine text={error}/>
-    <Button title={busy?"Saving…":t.hidden?"Unhide":"Hide transaction"} icon={t.hidden?"eye-outline":"eye-off-outline"} disabled={busy} onPress={()=>run(()=>api(path+"/visibility","PATCH",{hidden:!t.hidden}),t.hidden?"Transaction restored.":"Transaction hidden. Find it in the Hidden filter.")}/>
+    <Button title={busy?"Saving…":t.hidden?"Unhide":"Hide transaction"} icon={t.hidden?"eye-outline":"eye-off-outline"} disabled={busy} onPress={()=>run(()=>api(path+"/visibility","PATCH",{hidden:!t.hidden}),t.hidden?"Transaction restored.":"Transaction hidden. Find it in Settings → Hidden payments.")}/>
     <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
   </Dialog>;
   if(kind==="delete")return <Dialog title="Delete transaction?" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
@@ -409,4 +500,5 @@ const S=StyleSheet.create({
   dialog:{backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:26,padding:20,width:"100%",maxWidth:540,maxHeight:"91%",gap:16},
   error:{color:C.red,fontSize:13,lineHeight:18,flexShrink:1},banner:{flexDirection:"row",alignItems:"center",gap:10,backgroundColor:"#391F20",marginHorizontal:16,padding:12,borderRadius:12}
 });
+
 
