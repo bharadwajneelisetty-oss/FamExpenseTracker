@@ -9,7 +9,7 @@ budgeting and shared expense management.
 - Automated Gmail transaction synchronization
 - Transaction history, search and filtering
 - Expense categories and payment notes
-- Password-protected hidden payments in Settings, without changing financial totals
+- PIN-protected hidden payments in Settings, without changing financial totals
 - Delete transactions with confirmation and protection against Gmail re-import
 - Equal and custom expense splitting
 - Outstanding balances and repayment matching
@@ -22,12 +22,12 @@ budgeting and shared expense management.
 
 Open a transaction from Overview or Transactions to hide or delete it.
 
-- **Hide:** Removes the transaction from regular activity, review lists and incoming repayment suggestions. It still counts toward spending, budgets and friend balances. Open **Settings → Hidden payments** to create a separate password on first use. Enter it each time to view, restore or delete hidden entries, across all months.
+- **Hide:** Removes the transaction from regular activity, review lists and incoming repayment suggestions. It still counts toward spending, budgets and friend balances. Open **Settings → Hidden payments** to create a separate 4–8 digit numeric PIN on first use. Enter it each time to view, restore or delete hidden entries, across all months.
 - **Delete:** Permanently removes the transaction and its unpaid split from the tracker. Totals, budgets and friend balances recalculate. Transactions linked to recorded repayments are protected; hide them instead. An ID and timestamp are retained to prevent Gmail from importing the deleted transaction again. The original Gmail message and payment are untouched.
 
-Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. Passwords are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Keep the separate password safe: the app does not offer password recovery.
+Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. PINs are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. Choose a longer PIN for stronger protection. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Use **Change PIN** with your current PIN, or **Forgot PIN?** with the private one-time recovery code shown on setup. Save that code separately. Changing or resetting the PIN invalidates previous vault tokens and replaces the recovery code. Neither the PIN nor recovery code is stored in plaintext. If you lose both, the app cannot recover hidden payments. Existing legacy passwords can be converted via Change PIN.
 
-The backend initializes the required visibility column, deletion-marker table and password table automatically on the existing PostgreSQL database, retrying initialization after temporary connection failures.
+The backend initializes the required visibility column, deletion-marker table and vault table automatically on the existing PostgreSQL database, retrying initialization after temporary connection failures.
 
 ## Tech Stack
 
@@ -73,7 +73,7 @@ to match your backend deployment.
 
 Web application and standalone Android APK deployed.
 Gmail synchronization and manual background notification
-delivery verified. Deploy both updated backend and web build, and rebuild the Android APK to use password-protected hidden payments.
+delivery verified. Deploy both updated backend and web build, and rebuild the Android APK to use PIN-protected hidden payments.
 
 ## Disclaimer
 
