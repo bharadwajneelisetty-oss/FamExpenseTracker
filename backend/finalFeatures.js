@@ -1,12 +1,23 @@
 module.exports = function installFeatures(app, pool) {
 
-    const schema = pool.query(`
+    // Retry a failed cold-start migration instead of caching a rejected promise.
+    let schemaPromise;
+    function ensureSchema() {
+        if (!schemaPromise) schemaPromise = pool.query(`
         ALTER TABLE transactions
         ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE;
 
         CREATE TABLE IF NOT EXISTS deleted_transactions (
             transaction_id TEXT PRIMARY KEY,
             occurred_at TIMESTAMPTZ NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS hidden_vault (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TIMESTAMPTZ
         );
 
         ALTER TABLE settlements
@@ -20,11 +31,13 @@ module.exports = function installFeatures(app, pool) {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             token TEXT NOT NULL
         );
-    `);
-
-    schema.catch(e =>
-        console.error("Feature migration failed:", e.message)
-    );
+        `).catch(e => {
+            schemaPromise = undefined;
+            console.error("Feature migration failed:", e.message);
+            throw e;
+        });
+        return schemaPromise;
+    }
 
     const candidateSQL = `
         WITH friends AS (
@@ -97,7 +110,7 @@ module.exports = function installFeatures(app, pool) {
 
     app.get("/repayment-matches", async (req, res) => {
         try {
-            await schema;
+            await ensureSchema();
 
             const result = await pool.query(
                 candidateSQL, [null]
@@ -126,7 +139,7 @@ module.exports = function installFeatures(app, pool) {
         let client;
 
         try {
-            await schema;
+            await ensureSchema();
             client = await pool.connect();
             await client.query("BEGIN");
 
@@ -205,6 +218,94 @@ module.exports = function installFeatures(app, pool) {
         }
     });
 
+    const crypto = require("node:crypto");
+    const scrypt = require("node:util").promisify(crypto.scrypt);
+    const vaultLifetime = 5 * 60 * 1000;
+    const validPassword = password => typeof password === "string" &&
+        password.length >= 8 && Buffer.byteLength(password, "utf8") <= 128;
+    const deriveHash = (password, salt) => scrypt(password, salt, 32, {
+        N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024
+    });
+    const signToken = (payload, hash) => crypto.createHmac("sha256", Buffer.from(hash,"hex"))
+        .update(payload).digest("hex");
+    function issueVaultToken(hash) {
+        const expiresAt = Date.now() + vaultLifetime;
+        const payload = "hidden-v1." + expiresAt + "." + crypto.randomBytes(16).toString("hex");
+        return { token: payload + "." + signToken(payload, hash), expiresAt };
+    }
+    async function canOpenHidden(req, db = pool) {
+        const token = req.get("x-hidden-token");
+        if (typeof token !== "string" ||
+            !/^hidden-v1\.\d{13}\.([a-f0-9]{32})\.([a-f0-9]{64})$/.test(token)) return false;
+        const pieces = token.split(".");
+        const expiresAt = Number(pieces[1]);
+        if (expiresAt <= Date.now() || expiresAt > Date.now() + vaultLifetime) return false;
+        const result = await db.query("SELECT password_hash FROM hidden_vault WHERE id=1");
+        const hash = result.rows[0]?.password_hash;
+        if (!hash) return false;
+        const expected = Buffer.from(signToken(pieces.slice(0,3).join("."),hash),"hex");
+        return crypto.timingSafeEqual(expected,Buffer.from(pieces[3],"hex"));
+    }
+    const hiddenSQL = "SELECT t.*, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) WHERE t.hidden ORDER BY t.occurred_at DESC";
+    app.get("/hidden/status", async (req,res) => {
+        try {
+            await ensureSchema();
+            const result = await pool.query("SELECT 1 FROM hidden_vault WHERE id=1");
+            res.json({configured: result.rowCount > 0});
+        } catch(e) { fail(res,e); }
+    });
+    app.post("/hidden/setup", async (req,res) => {
+        const password = req.body?.password;
+        if (!validPassword(password)) return res.status(400).json({message:"Use at least 8 characters and no more than 128 UTF-8 bytes."});
+        try {
+            await ensureSchema();
+            const prior = await pool.query("SELECT 1 FROM hidden_vault WHERE id=1");
+            if (prior.rowCount) return res.status(409).json({message:"A hidden payments password already exists. Reopen Hidden payments to unlock."});
+            const salt = crypto.randomBytes(16).toString("hex");
+            const hash = (await deriveHash(password,salt)).toString("hex");
+            const result = await pool.query("INSERT INTO hidden_vault(id,salt,password_hash) VALUES(1,$1,$2) ON CONFLICT (id) DO NOTHING RETURNING id",[salt,hash]);
+            if (!result.rowCount) return res.status(409).json({message:"Password already set. Reopen Hidden payments."});
+            res.status(201).json({configured:true});
+        } catch(e) { fail(res,e); }
+    });
+    app.post("/hidden/unlock", async (req,res) => {
+        const password = req.body?.password;
+        if (typeof password !== "string" || Buffer.byteLength(password,"utf8") > 128) return res.status(400).json({message:"Invalid password."});
+        let client;
+        try {
+            await ensureSchema();
+            client = await pool.connect();
+            await client.query("BEGIN");
+            const result = await client.query("SELECT salt,password_hash,failed_attempts,locked_until, COALESCE(locked_until > now(),false) AS locked FROM hidden_vault WHERE id=1 FOR UPDATE");
+            const row = result.rows[0];
+            if (!row || row.locked) {
+                await client.query("ROLLBACK");
+                return res.status(row ? 429 : 409).json({message:row?"Too many failed attempts. Try again in 5 minutes.":"Set a hidden payments password first."});
+            }
+            const actual = await deriveHash(password,row.salt);
+            if (!crypto.timingSafeEqual(actual,Buffer.from(row.password_hash,"hex"))) {
+                const attempts = (row.locked_until ? 0 : Number(row.failed_attempts)) + 1;
+                await client.query("UPDATE hidden_vault SET failed_attempts=$1, locked_until=CASE WHEN $1>=5 THEN now() + interval '5 minutes' ELSE NULL END WHERE id=1",[attempts]);
+                await client.query("COMMIT");
+                return res.status(attempts>=5?429:401).json({message:attempts>=5?"Too many failed attempts. Try again in 5 minutes.":"Incorrect hidden payments password."});
+            }
+            await client.query("UPDATE hidden_vault SET failed_attempts=0,locked_until=NULL WHERE id=1");
+            await client.query("COMMIT");
+            res.json(issueVaultToken(row.password_hash));
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            fail(res,e);
+        } finally { if(client)client.release(); }
+    });
+    app.get("/hidden/transactions", async (req,res) => {
+        try {
+            await ensureSchema();
+            if (!await canOpenHidden(req)) return res.status(401).json({message:"Hidden payments are locked. Unlock again."});
+            const result = await pool.query(hiddenSQL);
+            res.json({transactions:result.rows});
+        } catch(e) { fail(res,e); }
+    });
+
     // Hidden transactions remain part of spending, budgets and friend balances.
     app.patch("/transactions/:id/visibility", async (req, res) => {
         const {hidden} = req.body || {};
@@ -212,13 +313,16 @@ module.exports = function installFeatures(app, pool) {
             return res.status(400).json({message: "hidden must be true or false"});
         }
         try {
-            await schema;
+            await ensureSchema();
+            if (!hidden && !await canOpenHidden(req)) {
+                return res.status(401).json({message:"Unlock Hidden payments before restoring a transaction."});
+            }
             const result = await pool.query(
-                "UPDATE transactions SET hidden=$1 WHERE transaction_id=$2 RETURNING transaction_id, hidden",
+                "UPDATE transactions SET hidden=$1 WHERE transaction_id=$2 AND hidden <> $1 RETURNING transaction_id, hidden",
                 [hidden, req.params.id]
             );
             if (!result.rowCount) {
-                return res.status(404).json({message: "Transaction not found"});
+                return res.status(404).json({message: "Transaction not found or visibility already changed"});
             }
             res.json(result.rows[0]);
         } catch (e) {
@@ -232,7 +336,7 @@ module.exports = function installFeatures(app, pool) {
         const id = req.params.id;
         let client;
         try {
-            await schema;
+            await ensureSchema();
             client = await pool.connect();
             await client.query("BEGIN");
 
@@ -247,12 +351,17 @@ module.exports = function installFeatures(app, pool) {
             }
 
             const transaction = await client.query(
-                "SELECT transaction_id, occurred_at FROM transactions WHERE transaction_id=$1 FOR UPDATE",
+                "SELECT transaction_id, occurred_at, hidden FROM transactions WHERE transaction_id=$1 FOR UPDATE",
                 [id]
             );
             if (!transaction.rowCount) {
                 await client.query("ROLLBACK");
                 return res.status(404).json({message: "Transaction not found"});
+            }
+
+            if (transaction.rows[0].hidden && !await canOpenHidden(req, client)) {
+                await client.query("ROLLBACK");
+                return res.status(401).json({message:"Unlock Hidden payments before deleting this transaction."});
             }
 
             await client.query("LOCK TABLE settlements IN SHARE MODE");
@@ -298,7 +407,7 @@ module.exports = function installFeatures(app, pool) {
             });
 
         try {
-            await schema;
+            await ensureSchema();
 
             await pool.query(
                 "INSERT INTO push_device(id,token) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET token=EXCLUDED.token",
@@ -314,7 +423,7 @@ module.exports = function installFeatures(app, pool) {
 
     app.delete("/push-device", async (req, res) => {
         try {
-            await schema;
+            await ensureSchema();
 
             await pool.query(
                 "DELETE FROM push_device WHERE id=1"
@@ -329,7 +438,7 @@ module.exports = function installFeatures(app, pool) {
     async function notifyExpense() {
 
         try {
-            await schema;
+            await ensureSchema();
 
             const row = (
                 await pool.query(
@@ -383,7 +492,9 @@ module.exports = function installFeatures(app, pool) {
         }
     }
 
-    notifyExpense.schema = schema;
+    notifyExpense.ensureSchema = ensureSchema;
+    Object.defineProperty(notifyExpense,"schema",{get:ensureSchema});
     return notifyExpense;
 };
+
 
