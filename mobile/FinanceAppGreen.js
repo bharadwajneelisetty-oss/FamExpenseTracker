@@ -301,15 +301,28 @@ function Connected({base,session,logout}){
   </View>;
 }
 
+function HiddenPinField({label,value,onChangeText,editable=true,legacy=false}) {
+  return <Field label={label} placeholder={legacy?"Previous password":"Enter PIN"} value={value}
+    onChangeText={v=>onChangeText(legacy?v:v.replace(/[^0-9]/g,"").slice(0,8))}
+    secureTextEntry keyboardType={legacy?"default":"number-pad"} autoCapitalize="none" autoCorrect={false}
+    autoComplete="off" maxLength={legacy?128:8} editable={editable}/>;
+}
 function HiddenVault({api,close,changed}){
-  const [configured,setConfigured]=useState(null),[password,setPassword]=useState(""),[confirm,setConfirm]=useState(""),
-    [token,setToken]=useState(""),[expiresAt,setExpiresAt]=useState(0),[items,setItems]=useState([]),
+  const [configured,setConfigured]=useState(null),[pinOnly,setPinOnly]=useState(true),
+    [recoveryConfigured,setRecoveryConfigured]=useState(false),[mode,setMode]=useState("unlock"),
+    [password,setPassword]=useState(""),[newPin,setNewPin]=useState(""),[confirm,setConfirm]=useState(""),
+    [recoveryInput,setRecoveryInput]=useState(""),[recoveryCode,setRecoveryCode]=useState(""),
+    [saved,setSaved]=useState(false),[token,setToken]=useState(""),[expiresAt,setExpiresAt]=useState(0),[items,setItems]=useState([]),
     [selected,setSelected]=useState(null),[confirmDelete,setConfirmDelete]=useState(false),[search,setSearch]=useState(""),
     [busy,setBusy]=useState(false),[error,setError]=useState("");
   const lock=useRef(false),alive=useRef(true);
+  const validPin=v=>/^[0-9]{4,8}$/.test(v);
+  const currentValid=pinOnly?validPin(password):password.length>0;
   useEffect(()=>{
     alive.current=true;
-    api("/hidden/status").then(r=>{if(alive.current)setConfigured(r.configured);}).catch(e=>{if(alive.current)setError(e.message);});
+    api("/hidden/status").then(r=>{if(alive.current){
+      setConfigured(r.configured);setPinOnly(r.pinOnly!==false);setRecoveryConfigured(!!r.recoveryConfigured);
+    }}).catch(e=>{if(alive.current)setError(e.message);});
     const sub=AppState.addEventListener("change",state=>{if(state!=="active")close();});
     const onVisibility=()=>{if(document.hidden)close();};
     if(web&&typeof document!=="undefined")document.addEventListener("visibilitychange",onVisibility);
@@ -320,20 +333,48 @@ function HiddenVault({api,close,changed}){
     const timer=setTimeout(close,Math.max(0,expiresAt-Date.now()));
     return ()=>clearTimeout(timer);
   },[expiresAt,close]);
-  async function unlock(){
+  function clearCredentials(){setPassword("");setNewPin("");setConfirm("");setRecoveryInput("");}
+  function clearHistory(){setToken("");setExpiresAt(0);setItems([]);setSelected(null);setConfirmDelete(false);setSearch("");}
+  function switchMode(next){
     if(lock.current)return;
-    if(configured===false&&(password.length<8||password!==confirm)){
-      setError("Use at least 8 characters and confirm the same password.");return;
+    clearCredentials();clearHistory();setRecoveryCode("");setSaved(false);setError("");setMode(next);
+  }
+  function showRecovery(code){
+    if(typeof code!=="string"||!code)throw Error("Recovery code was not returned. Reopen Hidden payments and change your PIN to get a new code.");
+    clearHistory();setConfigured(true);setPinOnly(true);setRecoveryConfigured(true);
+    setRecoveryCode(code);setSaved(false);setMode("savedCode");
+  }
+  async function submit(){
+    if(lock.current||configured===null)return;
+    const creating=configured===false;
+    const changing=mode==="change",resetting=mode==="reset";
+    if(creating||changing||resetting){
+      const pin=creating?password:newPin;
+      if(!validPin(pin)||pin!==confirm){setError("Enter 4–8 digits and repeat the same PIN.");return;}
+    }
+    if((changing||(!creating&&!resetting))&&!currentValid){
+      setError(pinOnly?"Enter your 4–8 digit PIN.":"Enter your previous password.");return;
+    }
+    if(resetting&&!/^[a-fA-F0-9]{32}$/.test(recoveryInput.replace(/[\s-]/g,""))){
+      setError("Enter your saved recovery code.");return;
     }
     lock.current=true;setBusy(true);setError("");
     try{
-      if(configured===false){await api("/hidden/setup","POST",{password});if(alive.current)setConfigured(true);}
-      const r=await api("/hidden/unlock","POST",{password});
-      const list=await api("/hidden/transactions","GET",undefined,r.token);
-      if(!alive.current)return;
-      setItems(list.transactions||[]);setToken(r.token);setExpiresAt(r.expiresAt);
+      if(creating){
+        const r=await api("/hidden/setup","POST",{password});
+        if(alive.current)showRecovery(r.recoveryCode);
+      }else if(changing||resetting){
+        const body=changing?{currentPin:password,newPin}:{recoveryCode:recoveryInput,newPin};
+        const r=await api(changing?"/hidden/change":"/hidden/reset","POST",body);
+        if(alive.current)showRecovery(r.recoveryCode);
+      }else{
+        const r=await api("/hidden/unlock","POST",{password});
+        const list=await api("/hidden/transactions","GET",undefined,r.token);
+        if(!alive.current)return;
+        setItems(list.transactions||[]);setToken(r.token);setExpiresAt(r.expiresAt);
+      }
     }catch(e){if(alive.current)setError(e.message);}
-    finally{lock.current=false;if(alive.current){setBusy(false);setPassword("");setConfirm("");}}
+    finally{lock.current=false;if(alive.current){setBusy(false);clearCredentials();}}
   }
   async function modify(remove){
     if(lock.current||!selected)return;
@@ -348,17 +389,39 @@ function HiddenVault({api,close,changed}){
     }catch(e){if(alive.current){if(e.status===401){setToken("");setExpiresAt(0);setItems([]);setSelected(null);setConfirmDelete(false);setSearch("");}setError(e.message);}}
     finally{lock.current=false;if(alive.current)setBusy(false);}
   }
+  if(mode==="savedCode"){
+    return <Dialog title="Save your recovery code" sub="PIN saved successfully" close={close} busy={false}>
+      <View style={{alignItems:"center",gap:9}}><Icon name="key-outline" size={34}/><Txt style={[S.muted,{textAlign:"center"}]}>Save this one-time code somewhere private, away from this app. It is shown only now. You can use it if you forget your PIN.</Txt></View>
+      <Card style={{padding:18,gap:8,alignItems:"center"}}><Txt selectable style={{fontSize:19,fontWeight:"700",textAlign:"center",letterSpacing:1}}>{recoveryCode.match(/.{1,4}/g)?.join(" ")||recoveryCode}</Txt><Txt style={S.muted}>Select the code to copy it.</Txt></Card>
+      <Pressable accessibilityRole="checkbox" accessibilityState={{checked:saved}} onPress={()=>setSaved(v=>!v)} style={[S.row,{paddingVertical:12,gap:10}]}><Icon name={saved?"checkbox-outline":"square-outline"}/><Txt style={{flex:1}}>I saved my recovery code</Txt></Pressable>
+      <Button title="Continue to unlock" disabled={!saved} onPress={()=>switchMode("unlock")} icon="lock-closed-outline"/>
+      <Txt style={[S.muted,{fontSize:12}]}>If you lose both the PIN and recovery code, the app cannot recover hidden payments. Changing or resetting the PIN replaces this code.</Txt>
+    </Dialog>;
+  }
   if(!token){
-    return <Dialog title="Hidden payments" sub={configured===false?"Create a separate password":"Locked · Private transaction history"} close={close} busy={busy}>
-      <View style={{alignItems:"center",gap:10,paddingVertical:8}}>
-        <View style={[S.avatar,{width:56,height:56,borderRadius:18}]}><Icon name="lock-closed-outline" size={27}/></View>
-        <Txt style={[S.muted,{textAlign:"center"}]}>{configured===false?"Choose a password you can remember. It cannot be recovered inside the app.":"Enter your hidden payments password to view your private history."}</Txt>
+    const creating=configured===false,changing=mode==="change",resetting=mode==="reset";
+    const title=creating?"Create PIN":changing?"Change PIN":resetting?"Forgot PIN?":"Hidden payments";
+    return <Dialog title={title} sub={creating?"Choose a private numeric PIN":changing?"Verify your current PIN":resetting?"Reset using your recovery code":"Locked · Private transaction history"} close={close} busy={busy}>
+      <View style={{alignItems:"center",gap:9,paddingVertical:6}}>
+        <View style={[S.avatar,{width:56,height:56,borderRadius:18}]}><Icon name={resetting?"key-outline":"lock-closed-outline"} size={27}/></View>
+        <Txt style={[S.muted,{textAlign:"center"}]}>{creating?"Use any 4–8 digits. No letters, capitals or symbols.":changing?"Enter your current PIN and choose a new one.":resetting?"Enter the one-time recovery code you saved, then choose a new PIN.":"Enter your separate PIN to view hidden payments."}</Txt>
       </View>
       {configured===null?<>{error?<ErrorLine text={error}/>:<ActivityIndicator color={C.accent}/>}</>:<>
-        <Field label={configured?"Password":"New password (at least 8 characters)"} placeholder="Enter password" secureTextEntry autoCapitalize="none" autoCorrect={false} value={password} onChangeText={setPassword} editable={!busy}/>
-        {!configured&&<Field label="Confirm password" placeholder="Repeat password" secureTextEntry autoCapitalize="none" autoCorrect={false} value={confirm} onChangeText={setConfirm} editable={!busy}/>}
+        {!resetting&&<HiddenPinField label={creating?"New PIN":pinOnly?(changing?"Current PIN":"PIN"):"Previous password"} legacy={!creating&&!pinOnly} value={password} onChangeText={setPassword} editable={!busy}/>}
+        {resetting&&<Field label="Recovery code" value={recoveryInput} onChangeText={setRecoveryInput} placeholder="Saved recovery code" autoCapitalize="characters" autoCorrect={false} autoComplete="off" secureTextEntry maxLength={64} editable={!busy}/>}
+        {(changing||resetting)&&<HiddenPinField label="New PIN" value={newPin} onChangeText={setNewPin} editable={!busy}/>}
+        {(creating||changing||resetting)&&<HiddenPinField label="Confirm PIN" value={confirm} onChangeText={setConfirm} editable={!busy}/>}
+        {resetting&&!recoveryConfigured&&<Txt style={S.error}>No recovery code was set for the previous version. If you remember your old password, use Change PIN to create one.</Txt>}
         <ErrorLine text={error}/>
-        <Button title={busy?"Unlocking…":configured?"Unlock":"Set password and unlock"} icon="lock-open-outline" disabled={busy||!password||(!configured&&!confirm)} onPress={unlock}/>
+        <Button title={busy?"Working…":creating?"Create PIN":changing?"Save new PIN":resetting?"Reset PIN":"Unlock"} icon={creating||changing||resetting?"key-outline":"lock-open-outline"}
+          disabled={busy||(resetting&&!recoveryConfigured)||((creating||changing||resetting)&&!confirm)||(!resetting&&!password)} onPress={submit}/>
+        {!creating&&(changing||resetting?<Button secondary title="Back to unlock" disabled={busy} onPress={()=>switchMode("unlock")}/>:<>
+          <View style={{flexDirection:"row",flexWrap:"wrap",gap:10}}>
+            <Button secondary style={{flex:1}} title="Change PIN" icon="key-outline" disabled={busy} onPress={()=>switchMode("change")}/>
+            <Button secondary style={{flex:1}} title="Forgot PIN?" disabled={busy} onPress={()=>switchMode("reset")}/>
+          </View>
+          {!pinOnly&&<Txt style={S.muted}>Your old password still works. Use Change PIN to switch to a numeric PIN and create a recovery code.</Txt>}
+        </>)}
       </>}
     </Dialog>;
   }
@@ -378,6 +441,7 @@ function HiddenVault({api,close,changed}){
       <Txt style={S.muted}>Hidden payments still count toward totals and friend balances.</Txt>
       {items.filter(t=>[t.person,t.reason,t.category,t.amount].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))).map(t=><TxRow key={t.transaction_id} item={t} onPress={setSelected}/>)}
       {!items.length&&<Empty icon="eye-off-outline" title="No hidden payments" body="Hide a payment from its transaction details to find it here."/>}
+      <Button secondary title="Change PIN" icon="key-outline" disabled={busy} onPress={()=>switchMode("change")}/>
       <Button secondary title="Lock hidden payments" icon="lock-closed-outline" onPress={close}/>
     </>}
   </Dialog>;
