@@ -69,7 +69,7 @@ app.use((req, res, next) => {
             req.path === "/push-device") ||
         (req.method === "GET" && req.path === "/transactions") ||
         (req.method === "GET" && ["/hidden/status", "/hidden/transactions"].includes(req.path)) ||
-        (req.method === "POST" && ["/hidden/setup", "/hidden/unlock"].includes(req.path)) ||
+        (req.method === "POST" && ["/hidden/setup", "/hidden/unlock", "/hidden/change", "/hidden/reset"].includes(req.path)) ||
         (req.method === "PATCH" && ["reason", "category", "visibility"].includes(action)) ||
         (["GET", "POST"].includes(req.method) && action === "shares") ||
         (req.method === "DELETE" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
