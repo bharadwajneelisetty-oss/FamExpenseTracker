@@ -25,7 +25,7 @@ app.use((req, res, next) => {
         );
         res.setHeader(
             "Access-Control-Allow-Headers",
-            "Content-Type, X-Dev-Key"
+            "Content-Type, X-Dev-Key, X-Hidden-Token"
         );
 
         if (req.method === "OPTIONS") {
@@ -41,6 +41,10 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json());
+app.use((req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+});
 
 app.use((req, res, next) => {
 
@@ -64,6 +68,8 @@ app.use((req, res, next) => {
         (["PUT","DELETE"].includes(req.method) &&
             req.path === "/push-device") ||
         (req.method === "GET" && req.path === "/transactions") ||
+        (req.method === "GET" && ["/hidden/status", "/hidden/transactions"].includes(req.path)) ||
+        (req.method === "POST" && ["/hidden/setup", "/hidden/unlock"].includes(req.path)) ||
         (req.method === "PATCH" && ["reason", "category", "visibility"].includes(action)) ||
         (["GET", "POST"].includes(req.method) && action === "shares") ||
         (req.method === "DELETE" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
@@ -328,15 +334,31 @@ app.get("/gmail/transactions", async (req, res) => {
 app.get("/transactions", async (req, res) => {
 
     try {
-        await featureSchema;
+        await ensureFeatureSchema();
 
         const result = await pool.query(
-            "SELECT t.*, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) ORDER BY t.occurred_at DESC"
+            "SELECT t.*, to_char(t.occurred_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM') AS month, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) ORDER BY t.occurred_at DESC"
         );
 
+        // Return individual details only for visible rows. Hidden payments still
+        // contribute aggregate amounts per month/category to financial totals.
+        const transactions = [];
+        const aggregates = new Map();
+        for (const t of result.rows) {
+            if (!t.hidden) { transactions.push(t); continue; }
+            const key = JSON.stringify([t.month,t.type,t.category]);
+            if (!aggregates.has(key)) aggregates.set(key,{
+                month:t.month,type:t.type,category:t.category,
+                amount:0,personal_amount:0
+            });
+            const summary = aggregates.get(key);
+            summary.amount += Number(t.amount);
+            summary.personal_amount += Number(t.personal_amount);
+        }
         res.json({
             total: result.rows.length,
-            transactions: result.rows
+            transactions,
+            hiddenSummary:[...aggregates.values()]
         });
 
     } catch (error) {
@@ -352,7 +374,7 @@ app.get("/transactions", async (req, res) => {
 app.get("/sync/preview", async (req, res) => {
 
     try {
-        await featureSchema;
+        await ensureFeatureSchema();
 
         const result = await pool.query(
             "SELECT GREATEST((SELECT MAX(occurred_at) FROM transactions), (SELECT MAX(occurred_at) FROM deleted_transactions)) AS latest"
@@ -403,7 +425,7 @@ let syncInProgress = false;
 
 
 async function syncTransactions() {
-    await featureSchema;
+    await ensureFeatureSchema();
     const client = await pool.connect();
 
     try {
@@ -610,6 +632,7 @@ app.post("/sync", async (req, res) => {
 app.patch("/transactions/:id/reason", async (req, res) => {
 
     try {
+        await ensureFeatureSchema();
 
         const id = req.params.id;
 
@@ -623,7 +646,7 @@ app.patch("/transactions/:id/reason", async (req, res) => {
         }
 
         const result = await pool.query(
-            "UPDATE transactions SET reason = $1 WHERE transaction_id = $2 RETURNING transaction_id, reason",
+            "UPDATE transactions SET reason = $1 WHERE transaction_id = $2 AND NOT hidden RETURNING transaction_id, reason",
             [reason.trim(), id]
         );
 
@@ -671,9 +694,10 @@ app.patch("/transactions/:id/category", async (req, res) => {
     }
 
     try {
+        await ensureFeatureSchema();
 
         const result = await pool.query(
-            "UPDATE transactions SET category = $1 WHERE transaction_id = $2 AND type = 'DEBIT' RETURNING transaction_id, category",
+            "UPDATE transactions SET category = $1 WHERE transaction_id = $2 AND type = 'DEBIT' AND NOT hidden RETURNING transaction_id, category",
             [category, id]
         );
 
@@ -731,9 +755,10 @@ function splitSummary(
 app.get("/transactions/:id/shares", async (req, res) => {
 
     try {
+        await ensureFeatureSchema();
 
         const result = await pool.query(
-            "SELECT (t.amount * 100)::bigint AS paise, COALESCE( (SELECT jsonb_agg( jsonb_build_object( 'id', s.id::text, 'person', s.person, 'owed_amount', s.owed_amount::text ) ORDER BY s.id ) FROM expense_shares s WHERE s.transaction_id = t.transaction_id), '[]'::jsonb ) AS shares, EXISTS ( SELECT 1 FROM expense_shares s JOIN settlements p ON lower(btrim(p.person)) = lower(btrim(s.person)) WHERE s.transaction_id = t.transaction_id ) AS repayment_locked FROM transactions t WHERE t.transaction_id = $1 AND t.type = 'DEBIT'",
+            "SELECT (t.amount * 100)::bigint AS paise, COALESCE( (SELECT jsonb_agg( jsonb_build_object( 'id', s.id::text, 'person', s.person, 'owed_amount', s.owed_amount::text ) ORDER BY s.id ) FROM expense_shares s WHERE s.transaction_id = t.transaction_id), '[]'::jsonb ) AS shares, EXISTS ( SELECT 1 FROM expense_shares s JOIN settlements p ON lower(btrim(p.person)) = lower(btrim(s.person)) WHERE s.transaction_id = t.transaction_id ) AS repayment_locked FROM transactions t WHERE t.transaction_id = $1 AND t.type = 'DEBIT' AND NOT t.hidden",
             [req.params.id]
         );
 
@@ -812,13 +837,14 @@ app.post("/transactions/:id/shares", async (req, res) => {
     let client;
 
     try {
+        await ensureFeatureSchema();
 
         client = await pool.connect();
 
         await client.query("BEGIN");
 
         const expense = await client.query(
-            "SELECT (amount * 100)::bigint AS paise FROM transactions WHERE transaction_id = $1 AND type = 'DEBIT' FOR UPDATE",
+            "SELECT (amount * 100)::bigint AS paise FROM transactions WHERE transaction_id = $1 AND type = 'DEBIT' AND NOT hidden FOR UPDATE",
             [id]
         );
 
@@ -1304,7 +1330,8 @@ app.delete("/budgets", async (req, res) => {
 
 
 const notifyExpense = require("./finalFeatures")(app, pool);
-const featureSchema = notifyExpense.schema;
+const ensureFeatureSchema = notifyExpense.ensureSchema;
 
 module.exports = app;
+
 
