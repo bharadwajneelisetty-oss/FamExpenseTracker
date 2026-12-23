@@ -10,6 +10,7 @@ budgeting and shared expense management.
 - Transaction history, search and filtering
 - Expense categories and payment notes
 - PIN-protected hidden payments in Settings, without changing financial totals
+- Numeric PIN setup, PIN changes, and one-time recovery-code reset
 - Delete transactions with confirmation and protection against Gmail re-import
 - Equal and custom expense splitting
 - Outstanding balances and repayment matching
@@ -71,9 +72,9 @@ to match your backend deployment.
 
 ## Project Status
 
-Web application and standalone Android APK deployed.
-Gmail synchronization and manual background notification
-delivery verified. Deploy both updated backend and web build, and rebuild the Android APK to use PIN-protected hidden payments.
+**Completed and deployed.** The web application and updated standalone Android APK use the cloud-hosted API and Neon PostgreSQL database. Gmail synchronization, background notification delivery, transaction hide/delete, and the hidden-payment PIN setup, change, and recovery flows have been manually tested. Scheduled synchronization does not require the development computer to stay on.
+
+Open the live web application below with your private access key. Android users can install a signed preview APK built with Expo EAS.
 
 ## Disclaimer
 
