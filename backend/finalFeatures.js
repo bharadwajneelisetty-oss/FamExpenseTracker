@@ -1,6 +1,14 @@
 module.exports = function installFeatures(app, pool) {
 
     const schema = pool.query(`
+        ALTER TABLE transactions
+        ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE;
+
+        CREATE TABLE IF NOT EXISTS deleted_transactions (
+            transaction_id TEXT PRIMARY KEY,
+            occurred_at TIMESTAMPTZ NOT NULL
+        );
+
         ALTER TABLE settlements
         ADD COLUMN IF NOT EXISTS source_transaction_id
         TEXT REFERENCES transactions(transaction_id);
@@ -63,6 +71,7 @@ module.exports = function installFeatures(app, pool) {
             WHERE person = f.person
         ) p
         WHERE t.type = 'CREDIT'
+          AND NOT t.hidden
           AND t.status = 'SUCCESS'
           AND t.amount > 0
           AND t.occurred_at >= f.first_expense
@@ -196,6 +205,88 @@ module.exports = function installFeatures(app, pool) {
         }
     });
 
+    // Hidden transactions remain part of spending, budgets and friend balances.
+    app.patch("/transactions/:id/visibility", async (req, res) => {
+        const {hidden} = req.body || {};
+        if (typeof hidden !== "boolean") {
+            return res.status(400).json({message: "hidden must be true or false"});
+        }
+        try {
+            await schema;
+            const result = await pool.query(
+                "UPDATE transactions SET hidden=$1 WHERE transaction_id=$2 RETURNING transaction_id, hidden",
+                [hidden, req.params.id]
+            );
+            if (!result.rowCount) {
+                return res.status(404).json({message: "Transaction not found"});
+            }
+            res.json(result.rows[0]);
+        } catch (e) {
+            fail(res, e);
+        }
+    });
+
+    // Keep only the ID and timestamp of deleted imports to prevent re-imports.
+    // Lock against Gmail sync, split editing and repayment recording.
+    app.delete("/transactions/:id", async (req, res) => {
+        const id = req.params.id;
+        let client;
+        try {
+            await schema;
+            client = await pool.connect();
+            await client.query("BEGIN");
+
+            const syncLock = await client.query(
+                "SELECT pg_try_advisory_xact_lock(7216543001::bigint) AS acquired"
+            );
+            if (!syncLock.rows[0].acquired) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                    message: "Gmail is syncing. Please try deleting again shortly."
+                });
+            }
+
+            const transaction = await client.query(
+                "SELECT transaction_id, occurred_at FROM transactions WHERE transaction_id=$1 FOR UPDATE",
+                [id]
+            );
+            if (!transaction.rowCount) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({message: "Transaction not found"});
+            }
+
+            await client.query("LOCK TABLE settlements IN SHARE MODE");
+            const payments = await client.query(
+                "SELECT 1 FROM settlements p WHERE p.source_transaction_id=$1 OR EXISTS (SELECT 1 FROM expense_shares s WHERE s.transaction_id=$1 AND lower(btrim(s.person))=lower(btrim(p.person))) LIMIT 1",
+                [id]
+            );
+            if (payments.rowCount) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                    message: "This transaction is linked to recorded repayments or a split with repayments. Hide it instead to preserve your balances."
+                });
+            }
+
+            await client.query(
+                "INSERT INTO deleted_transactions(transaction_id,occurred_at) VALUES ($1,$2) ON CONFLICT (transaction_id) DO NOTHING",
+                [id, transaction.rows[0].occurred_at]
+            );
+            await client.query(
+                "DELETE FROM expense_shares WHERE transaction_id=$1", [id]
+            );
+            await client.query(
+                "DELETE FROM transactions WHERE transaction_id=$1", [id]
+            );
+            await client.query("COMMIT");
+            res.json({deleted: id});
+        } catch (e) {
+            if (client) await client.query("ROLLBACK").catch(() => {});
+            fail(res, e);
+        } finally {
+            if (client) client.release();
+        }
+    });
+
     app.put("/push-device", async (req, res) => {
 
         const token = req.body?.token;
@@ -235,7 +326,7 @@ module.exports = function installFeatures(app, pool) {
         }
     });
 
-    return async function notifyExpense() {
+    async function notifyExpense() {
 
         try {
             await schema;
@@ -290,5 +381,9 @@ module.exports = function installFeatures(app, pool) {
         } catch (e) {
             console.log("Push delivery attempt failed.");
         }
-    };
+    }
+
+    notifyExpense.schema = schema;
+    return notifyExpense;
 };
+
