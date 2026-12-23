@@ -9,12 +9,23 @@ budgeting and shared expense management.
 - Automated Gmail transaction synchronization
 - Transaction history, search and filtering
 - Expense categories and payment notes
+- Hide and restore transactions without changing totals
+- Delete transactions with confirmation and protection against Gmail re-import
 - Equal and custom expense splitting
 - Outstanding balances and repayment matching
 - Personal spending analytics
 - Monthly category budgets
 - Android background push notifications
 - Responsive dark-mode web and Android interfaces
+
+## Transaction management
+
+Open a transaction from Overview or Transactions to hide or delete it.
+
+- **Hide:** Removes the transaction from regular activity, review lists and incoming repayment suggestions. It still counts toward spending, budgets and friend balances. Select **Hidden** in Transactions to restore it; choose **All** months to find older entries.
+- **Delete:** Permanently removes the transaction and its unpaid split from the tracker. Totals, budgets and friend balances recalculate. Transactions linked to recorded repayments are protected; hide them instead. An ID and timestamp are retained to prevent Gmail from importing the deleted transaction again. The original Gmail message and payment are untouched.
+
+Both actions require the private access key. The backend initializes the required visibility column and deletion-marker table automatically on the existing PostgreSQL database.
 
 ## Tech Stack
 
@@ -60,7 +71,7 @@ to match your backend deployment.
 
 Web application and standalone Android APK deployed.
 Gmail synchronization and manual background notification
-delivery verified.
+delivery verified. The hide and delete controls are available in the source code; deploy the updated backend and web build, and rebuild the Android APK to use them.
 
 ## Disclaimer
 
@@ -75,3 +86,4 @@ by Neelisetty Venkata Sai Bharadwaj.
 [Open FamExpenseTracker](https://famexpense-tracker.vercel.app)
 
 Personal application. Access key required.
+
