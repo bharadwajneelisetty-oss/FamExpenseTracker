@@ -55,7 +55,7 @@ app.use((req, res, next) => {
     }
 
     const action = req.path.match(
-        /^\/transactions\/[^/]+\/(reason|category|shares)\/?$/
+        /^\/transactions\/[^/]+\/(reason|category|shares|visibility)\/?$/
     )?.[1];
 
     const allowed =
@@ -64,8 +64,9 @@ app.use((req, res, next) => {
         (["PUT","DELETE"].includes(req.method) &&
             req.path === "/push-device") ||
         (req.method === "GET" && req.path === "/transactions") ||
-        (req.method === "PATCH" && ["reason", "category"].includes(action)) ||
+        (req.method === "PATCH" && ["reason", "category", "visibility"].includes(action)) ||
         (["GET", "POST"].includes(req.method) && action === "shares") ||
+        (req.method === "DELETE" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
         (req.method === "GET" && req.path === "/balances") ||
         (req.method === "GET" && req.path === "/friends") ||
         (["GET", "PUT", "DELETE"].includes(req.method) && req.path === "/budgets") ||
@@ -327,6 +328,7 @@ app.get("/gmail/transactions", async (req, res) => {
 app.get("/transactions", async (req, res) => {
 
     try {
+        await featureSchema;
 
         const result = await pool.query(
             "SELECT t.*, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) ORDER BY t.occurred_at DESC"
@@ -350,9 +352,10 @@ app.get("/transactions", async (req, res) => {
 app.get("/sync/preview", async (req, res) => {
 
     try {
+        await featureSchema;
 
         const result = await pool.query(
-            "SELECT MAX(occurred_at) AS latest FROM transactions"
+            "SELECT GREATEST((SELECT MAX(occurred_at) FROM transactions), (SELECT MAX(occurred_at) FROM deleted_transactions)) AS latest"
         );
 
         const latest = result.rows[0].latest;
@@ -400,6 +403,7 @@ let syncInProgress = false;
 
 
 async function syncTransactions() {
+    await featureSchema;
     const client = await pool.connect();
 
     try {
@@ -437,7 +441,7 @@ async function syncTransactionsInner() {
     try {
 
         const result = await pool.query(
-            "SELECT MAX(occurred_at) AS latest FROM transactions"
+            "SELECT GREATEST((SELECT MAX(occurred_at) FROM transactions), (SELECT MAX(occurred_at) FROM deleted_transactions)) AS latest"
         );
 
         const latest = result.rows[0].latest;
@@ -542,7 +546,7 @@ async function syncTransactionsInner() {
             }
 
             const result = await pool.query(
-                "INSERT INTO transactions (transaction_id, amount, person, occurred_at, type, status, reason) VALUES ($1, $2, $3, ($4::timestamp AT TIME ZONE 'Asia/Kolkata'), $5, 'SUCCESS', NULL) ON CONFLICT (transaction_id) DO NOTHING",
+                "INSERT INTO transactions (transaction_id, amount, person, occurred_at, type, status, reason) SELECT $1::text, $2::numeric, $3::text, ($4::timestamp AT TIME ZONE 'Asia/Kolkata'), $5::text, 'SUCCESS', NULL WHERE NOT EXISTS (SELECT 1 FROM deleted_transactions WHERE transaction_id = $1::text) ON CONFLICT (transaction_id) DO NOTHING",
                 [
                     match[6],
                     Number(match[2].replace(/,/g, "")),
@@ -1300,5 +1304,7 @@ app.delete("/budgets", async (req, res) => {
 
 
 const notifyExpense = require("./finalFeatures")(app, pool);
+const featureSchema = notifyExpense.schema;
 
 module.exports = app;
+
