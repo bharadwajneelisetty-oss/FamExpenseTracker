@@ -20,6 +20,12 @@ module.exports = function installFeatures(app, pool) {
             locked_until TIMESTAMPTZ
         );
 
+        ALTER TABLE hidden_vault
+        ADD COLUMN IF NOT EXISTS recovery_hash TEXT,
+        ADD COLUMN IF NOT EXISTS pin_only BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS recovery_failed_attempts INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS recovery_locked_until TIMESTAMPTZ;
+
         ALTER TABLE settlements
         ADD COLUMN IF NOT EXISTS source_transaction_id
         TEXT REFERENCES transactions(transaction_id);
@@ -221,8 +227,20 @@ module.exports = function installFeatures(app, pool) {
     const crypto = require("node:crypto");
     const scrypt = require("node:util").promisify(crypto.scrypt);
     const vaultLifetime = 5 * 60 * 1000;
-    const validPassword = password => typeof password === "string" &&
-        password.length >= 8 && Buffer.byteLength(password, "utf8") <= 128;
+    const validPin = pin => typeof pin === "string" && /^[0-9]{4,8}$/.test(pin);
+    const pinHint = "Choose 4 to 8 digits. No letters or symbols needed.";
+    const safeEqual = (a,b) => {
+        const aa = Buffer.from(a,"hex"), bb = Buffer.from(b,"hex");
+        return aa.length === 32 && bb.length === 32 && crypto.timingSafeEqual(aa,bb);
+    };
+    const recoveryDigest = code => crypto.createHash("sha256").update(code,"utf8").digest("hex");
+    function newRecovery() {
+        const code = crypto.randomBytes(16).toString("hex").toUpperCase();
+        return {code, hash:recoveryDigest(code)};
+    }
+    const normalizeRecovery = value => typeof value === "string" && value.length <= 64
+        ? value.replace(/[\s-]/g,"").toUpperCase() : "";
+    const validCredential = value => typeof value === "string" && Buffer.byteLength(value,"utf8") <= 128;
     const deriveHash = (password, salt) => scrypt(password, salt, 32, {
         N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024
     });
@@ -250,48 +268,121 @@ module.exports = function installFeatures(app, pool) {
     app.get("/hidden/status", async (req,res) => {
         try {
             await ensureSchema();
-            const result = await pool.query("SELECT 1 FROM hidden_vault WHERE id=1");
-            res.json({configured: result.rowCount > 0});
+            const row = (await pool.query("SELECT pin_only, recovery_hash IS NOT NULL AS recovery_configured FROM hidden_vault WHERE id=1")).rows[0];
+            res.json({configured:!!row, pinOnly:row?.pin_only ?? true, recoveryConfigured:!!row?.recovery_configured});
         } catch(e) { fail(res,e); }
     });
     app.post("/hidden/setup", async (req,res) => {
         const password = req.body?.password;
-        if (!validPassword(password)) return res.status(400).json({message:"Use at least 8 characters and no more than 128 UTF-8 bytes."});
+        if (!validPin(password)) return res.status(400).json({message:pinHint});
         try {
             await ensureSchema();
             const prior = await pool.query("SELECT 1 FROM hidden_vault WHERE id=1");
-            if (prior.rowCount) return res.status(409).json({message:"A hidden payments password already exists. Reopen Hidden payments to unlock."});
+            if (prior.rowCount) return res.status(409).json({message:"A PIN already exists. Reopen Hidden payments to unlock."});
             const salt = crypto.randomBytes(16).toString("hex");
             const hash = (await deriveHash(password,salt)).toString("hex");
-            const result = await pool.query("INSERT INTO hidden_vault(id,salt,password_hash) VALUES(1,$1,$2) ON CONFLICT (id) DO NOTHING RETURNING id",[salt,hash]);
-            if (!result.rowCount) return res.status(409).json({message:"Password already set. Reopen Hidden payments."});
-            res.status(201).json({configured:true});
+            const recovery = newRecovery();
+            const result = await pool.query("INSERT INTO hidden_vault(id,salt,password_hash,pin_only,recovery_hash) VALUES(1,$1,$2,true,$3) ON CONFLICT (id) DO NOTHING RETURNING id",[salt,hash,recovery.hash]);
+            if (!result.rowCount) return res.status(409).json({message:"PIN already set. Reopen Hidden payments."});
+            res.status(201).json({configured:true, recoveryCode:recovery.code});
         } catch(e) { fail(res,e); }
     });
+
+    async function readLockedVault(client) {
+        return (await client.query(
+            "SELECT salt,password_hash,pin_only,recovery_hash,failed_attempts,locked_until,recovery_failed_attempts,recovery_locked_until,COALESCE(locked_until > now(),false) AS locked,COALESCE(recovery_locked_until > now(),false) AS recovery_locked FROM hidden_vault WHERE id=1 FOR UPDATE"
+        )).rows[0];
+    }
+    async function failedPin(client,row,res) {
+        const attempts = (row.locked_until ? 0 : Number(row.failed_attempts)) + 1;
+        await client.query("UPDATE hidden_vault SET failed_attempts=$1, locked_until=CASE WHEN $1>=5 THEN now() + interval '5 minutes' ELSE NULL END WHERE id=1",[attempts]);
+        await client.query("COMMIT");
+        return res.status(attempts>=5?429:401).json({message:attempts>=5?"Too many failed attempts. Try again in 5 minutes.":"Incorrect hidden payments PIN."});
+    }
+    const rejectLock = res => res.status(429).json({message:"Too many failed attempts. Try again in 5 minutes."});
+    async function replacePin(client,pin,recovery) {
+        const salt = crypto.randomBytes(16).toString("hex");
+        const hash = (await deriveHash(pin,salt)).toString("hex");
+        await client.query("UPDATE hidden_vault SET salt=$1,password_hash=$2,pin_only=true,recovery_hash=$3,failed_attempts=0,locked_until=NULL,recovery_failed_attempts=0,recovery_locked_until=NULL WHERE id=1",[salt,hash,recovery.hash]);
+    }
     app.post("/hidden/unlock", async (req,res) => {
         const password = req.body?.password;
-        if (typeof password !== "string" || Buffer.byteLength(password,"utf8") > 128) return res.status(400).json({message:"Invalid password."});
+        if (!validCredential(password)) return res.status(400).json({message:"Invalid PIN."});
         let client;
         try {
             await ensureSchema();
             client = await pool.connect();
             await client.query("BEGIN");
-            const result = await client.query("SELECT salt,password_hash,failed_attempts,locked_until, COALESCE(locked_until > now(),false) AS locked FROM hidden_vault WHERE id=1 FOR UPDATE");
-            const row = result.rows[0];
+            const row = await readLockedVault(client);
             if (!row || row.locked) {
                 await client.query("ROLLBACK");
-                return res.status(row ? 429 : 409).json({message:row?"Too many failed attempts. Try again in 5 minutes.":"Set a hidden payments password first."});
+                return row ? rejectLock(res) : res.status(409).json({message:"Set a hidden payments PIN first."});
             }
-            const actual = await deriveHash(password,row.salt);
-            if (!crypto.timingSafeEqual(actual,Buffer.from(row.password_hash,"hex"))) {
-                const attempts = (row.locked_until ? 0 : Number(row.failed_attempts)) + 1;
-                await client.query("UPDATE hidden_vault SET failed_attempts=$1, locked_until=CASE WHEN $1>=5 THEN now() + interval '5 minutes' ELSE NULL END WHERE id=1",[attempts]);
-                await client.query("COMMIT");
-                return res.status(attempts>=5?429:401).json({message:attempts>=5?"Too many failed attempts. Try again in 5 minutes.":"Incorrect hidden payments password."});
+            if ((row.pin_only && !validPin(password)) ||
+                !safeEqual((await deriveHash(password,row.salt)).toString("hex"),row.password_hash)) {
+                return await failedPin(client,row,res);
             }
             await client.query("UPDATE hidden_vault SET failed_attempts=0,locked_until=NULL WHERE id=1");
             await client.query("COMMIT");
             res.json(issueVaultToken(row.password_hash));
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            fail(res,e);
+        } finally { if(client)client.release(); }
+    });
+    // Changing the PIN requires the current credential, even from an unlocked screen.
+    // Both changes and recovery rotate the salt (invalidating outstanding vault tokens)
+    // and issue a replacement one-time recovery code.
+    app.post("/hidden/change", async (req,res) => {
+        const {currentPin,newPin} = req.body || {};
+        if (!validPin(newPin) || !validCredential(currentPin)) return res.status(400).json({message:pinHint});
+        let client;
+        try {
+            await ensureSchema();
+            client = await pool.connect();
+            await client.query("BEGIN");
+            const row = await readLockedVault(client);
+            if (!row || row.locked) {
+                await client.query("ROLLBACK");
+                return row ? rejectLock(res) : res.status(409).json({message:"Set a hidden payments PIN first."});
+            }
+            if ((row.pin_only && !validPin(currentPin)) ||
+                !safeEqual((await deriveHash(currentPin,row.salt)).toString("hex"),row.password_hash)) {
+                return await failedPin(client,row,res);
+            }
+            const recovery = newRecovery();
+            await replacePin(client,newPin,recovery);
+            await client.query("COMMIT");
+            res.json({changed:true,recoveryCode:recovery.code});
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            fail(res,e);
+        } finally { if(client)client.release(); }
+    });
+    app.post("/hidden/reset", async (req,res) => {
+        const {recoveryCode,newPin} = req.body || {};
+        const code = normalizeRecovery(recoveryCode);
+        if (!validPin(newPin) || !/^[A-F0-9]{32}$/.test(code)) return res.status(400).json({message:"Enter your saved recovery code and a 4–8 digit PIN."});
+        let client;
+        try {
+            await ensureSchema();
+            client = await pool.connect();
+            await client.query("BEGIN");
+            const row = await readLockedVault(client);
+            if (!row?.recovery_hash || row.recovery_locked) {
+                await client.query("ROLLBACK");
+                return row?.recovery_locked ? rejectLock(res) : res.status(409).json({message:"No recovery code is configured. If you remember your old password, use Change PIN first."});
+            }
+            if (!safeEqual(recoveryDigest(code),row.recovery_hash)) {
+                const attempts = (row.recovery_locked_until ? 0 : Number(row.recovery_failed_attempts)) + 1;
+                await client.query("UPDATE hidden_vault SET recovery_failed_attempts=$1,recovery_locked_until=CASE WHEN $1>=5 THEN now()+interval '5 minutes' ELSE NULL END WHERE id=1",[attempts]);
+                await client.query("COMMIT");
+                return res.status(attempts>=5?429:401).json({message:attempts>=5?"Too many failed attempts. Try again in 5 minutes.":"Incorrect recovery code."});
+            }
+            const recovery = newRecovery();
+            await replacePin(client,newPin,recovery);
+            await client.query("COMMIT");
+            res.json({changed:true,recoveryCode:recovery.code});
         } catch(e) {
             if(client)await client.query("ROLLBACK").catch(()=>{});
             fail(res,e);
