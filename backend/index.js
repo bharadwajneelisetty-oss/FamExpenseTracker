@@ -79,11 +79,11 @@ app.use((req, res, next) => {
         (["GET", "PATCH", "DELETE"].includes(req.method) && req.path === "/friends") ||
         (req.method === "POST" && req.path === "/friends/restore") ||
         (["GET", "PUT", "DELETE"].includes(req.method) && req.path === "/budgets") ||
-        (req.method === "POST" && req.path === "/settlements") ||
+        (["GET", "POST"].includes(req.method) && req.path === "/settlements") ||
         (req.method === "POST" && req.path === "/sync") ||
         (req.method === "GET" && req.path === "/sync/health") ||
         (req.method === "GET" && req.path === "/sync/preview") ||
-        (req.method === "DELETE" && /^\/settlements\/\d+$/.test(req.path));
+        (["PATCH", "DELETE"].includes(req.method) && /^\/settlements\/\d+$/.test(req.path));
 
     console.log(
         "API CHECK:",

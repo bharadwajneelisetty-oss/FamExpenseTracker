@@ -21,7 +21,7 @@ function fixture(){
         ],
         archive:{}
     };
-    let failSettlement=false,failMigration=false,lockBusy=false,migrations=0;
+    let failSettlement=false,failMigration=false,lockBusy=false,archiveBusy=false,schemaReady=false,migrations=0;
     const queries=[],routes={};
     const app={};
     for(const method of ["get","post","patch","put","delete"])app[method]=(p,h)=>routes[method.toUpperCase()+" "+p]=h;
@@ -39,10 +39,12 @@ function fixture(){
     function run(db,sql,args=[]){
         const q=sql.trim().replace(/\s+/g," ");
         queries.push(q);
+        if(q.startsWith("SELECT to_regclass"))return {rows:[{ready:schemaReady}]};
+        if(q.startsWith("SET LOCAL lock_timeout")){assert.match(q,/statement_timeout/);return {};}
         if(q.includes("CREATE TABLE IF NOT EXISTS friend_archive")){
             migrations++;
             if(failMigration)throw Error("mock migration failure");
-            return {};
+            schemaReady=true;return {};
         }
         if(q.includes("ALTER TABLE transactions")||q.startsWith("SELECT pg_advisory_xact_lock"))return {};
         if(q.startsWith("LOCK TABLE expense_shares")){
@@ -74,7 +76,7 @@ function fixture(){
             db.archive[args[0]]={owed:args[1],repaid:args[2]};
             return {};
         }
-        if(q==="DELETE FROM friend_archive WHERE person=$1"){delete db.archive[args[0]];return {};}
+        if(q==="DELETE FROM friend_archive WHERE person=$1"){if(archiveBusy)throw Object.assign(Error("busy"),{code:"55P03"});delete db.archive[args[0]];return {};}
         throw Error("Unexpected SQL: "+q);
     }
     const pool={
@@ -99,7 +101,7 @@ function fixture(){
         return res;
     }
     return {call,queries,notify,get state(){return state},get migrations(){return migrations},
-        failSettlement(v){failSettlement=v},failMigration(v){failMigration=v},lockBusy(v){lockBusy=v}};
+        failSettlement(v){failSettlement=v},failMigration(v){failMigration=v},lockBusy(v){lockBusy=v},archiveBusy(v){archiveBusy=v},schemaReady(v){schemaReady=v}};
 }
 
 test("rename edits both ledgers atomically, retaining amount, ID, notes and matched credit",async()=>{
@@ -209,4 +211,26 @@ test("renaming a participant invalidates existing split edit versions",()=>{
     assert.notEqual(version(shares),version([{...shares[0],person:"Jay"}]));
     assert.notEqual(version(shares),version([{...shares[0],owed_amount:"11.30"}]));
     assert.equal(version(shares),version(structuredClone(shares)));
+});
+
+test("restore skips balance aggregation and financial locks, is idempotent and bounds archive contention",async()=>{
+    const f=fixture();
+    f.schemaReady(true);
+    f.state.archive.Ji={owed:"1125",repaid:"1125"};
+    const original=structuredClone(f.state);
+    f.lockBusy(true);
+    f.archiveBusy(true);
+    assert.equal((await f.call("POST","/friends/restore",{person:"Ji"})).code,409);
+    assert.deepEqual(f.state,original);
+    f.archiveBusy(false);
+    for(let i=0;i<2;i++){
+        assert.equal((await f.call("POST","/friends/restore",{person:"Ji"})).code,200);
+    }
+    assert.equal(f.state.archive.Ji,undefined);
+    assert.deepEqual(f.state.shares,original.shares);
+    assert.deepEqual(f.state.settlements,original.settlements);
+    assert.equal(f.migrations,0);
+    assert.ok(f.queries.some(q=>q.startsWith("SET LOCAL lock_timeout")));
+    assert.ok(!f.queries.some(q=>q.startsWith("LOCK TABLE")||q.startsWith("WITH owed AS")));
+    assert.equal((await f.call("POST","/friends/restore",{person:""})).code,400);
 });

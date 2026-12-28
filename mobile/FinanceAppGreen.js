@@ -117,11 +117,26 @@ function Dialog({title,sub,close,busy,children}){
   </Modal>;
 }
 async function request(base,key,path,method="GET",body,hiddenToken){
-  const res=await fetch(base+path,{method,headers:{"x-dev-key":key,"Content-Type":"application/json",...(hiddenToken?{"x-hidden-token":hiddenToken}:{})},
-    ...(body===undefined?{}:{body:JSON.stringify(body)})});
-  const raw=await res.text();let data;try{data=JSON.parse(raw);}catch{data={message:raw};}
-  if(!res.ok){const e=Error(data.message||"Request failed ("+res.status+")");e.status=res.status;throw e;}
-  return data;
+  const controller=typeof AbortController==="function"?new AbortController():null;
+  // A sync can involve many emails; ordinary ledger operations should return promptly.
+  const timeoutMs=path==="/sync"&&method==="POST"?120000:20000;
+  let timer;
+  const deadline=new Promise((_,reject)=>{
+    timer=setTimeout(()=>{
+      const e=Error(method==="GET"?"Server is taking too long. Please refresh and try again.":
+        "Server is taking too long. Refresh your data before retrying; the change may already have been saved.");
+      e.code="REQUEST_TIMEOUT";reject(e);controller?.abort();
+    },timeoutMs);
+  });
+  try{
+    return await Promise.race([deadline,(async()=>{
+      const res=await fetch(base+path,{method,headers:{"x-dev-key":key,"Content-Type":"application/json",...(hiddenToken?{"x-hidden-token":hiddenToken}:{})},
+        ...(body===undefined?{}:{body:JSON.stringify(body)}),...(controller?{signal:controller.signal}:{})});
+      const raw=await res.text();let data;try{data=JSON.parse(raw);}catch{data={message:raw};}
+      if(!res.ok){const e=Error(data.message||"Request failed ("+res.status+")");e.status=res.status;throw e;}
+      return data;
+    })()]);
+  }finally{clearTimeout(timer);}
 }
 
 export default function FinanceApp({nativeApi}){
@@ -190,18 +205,21 @@ function Connected({base,session,logout}){
   },[refreshHealth]);
   const refresh=useCallback(async()=>{
     const id=++requestId.current;
-    const jobs=await Promise.allSettled([api("/transactions"),api("/balances"),api("/repayment-matches")]);
-    if(id!==requestId.current)return;
-    if(jobs[0].status==="fulfilled"){
-      const next=jobs[0].value.transactions||[];
-      const added=next.filter(t=>t.entry_source!=="CASH"&&t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
-      knownIds.current=new Set(next.map(t=>t.transaction_id));
-      if(added.length)setNotice(added.length+" new expense"+(added.length===1?"":"s")+" to review in Transactions.");
-      setTx(next);setHiddenSummary(jobs[0].value.hiddenSummary||[]);setLastSync(new Date());
-    }
-    if(jobs[1].status==="fulfilled")setBalances(jobs[1].value.balances||[]);
-    if(jobs[2].status==="fulfilled")setMatches(jobs[2].value.matches||[]);
-    setError(jobs.some(j=>j.status==="rejected")?"Some data could not refresh. Your last available data is still shown.":"");
+    // Each section can render when its own request completes instead of
+    // being held up by a slower, unrelated endpoint.
+    const jobs=await Promise.allSettled([
+      api("/transactions").then(data=>{
+        if(id!==requestId.current)return;
+        const next=data.transactions||[];
+        const added=next.filter(t=>t.entry_source!=="CASH"&&t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
+        knownIds.current=new Set(next.map(t=>t.transaction_id));
+        if(added.length)setNotice(added.length+" new expense"+(added.length===1?"":"s")+" to review in Transactions.");
+        setTx(next);setHiddenSummary(data.hiddenSummary||[]);setLastSync(new Date());
+      }),
+      api("/balances").then(data=>{if(id===requestId.current)setBalances(data.balances||[]);}),
+      api("/repayment-matches").then(data=>{if(id===requestId.current)setMatches(data.matches||[]);})
+    ]);
+    if(id===requestId.current)setError(jobs.some(j=>j.status==="rejected")?"Some data could not refresh. Your last available data is still shown.":"");
   },[api]);
   useEffect(()=>{refresh();const timer=setInterval(refresh,60000);return()=>{clearInterval(timer);requestId.current++;};},[refresh]);
   const loadBudget=useCallback(async()=>{const id=++budgetRequest.current;try{
@@ -256,6 +274,8 @@ function Connected({base,session,logout}){
         if(month!=="all")setMonth(monthOf(result.occurred_at));
       }
     }
+    if(source.kind==="friend-restore"&&result?.archived===false)
+      setBalances(old=>old.map(b=>b.person===result.person?{...b,archived:false}:b));
     setSheet(null);setNotice(text);refresh();if(page==="Budgets")loadBudget();
   }
   const top=<View style={S.top}>{!wide&&<BrandMark size={43}/>}<View style={{flex:1}}><Txt style={S.muted}>{page==="Overview"?"FamApp & cash transactions":"Your expense tracker"}</Txt><Txt style={S.h1}>{page==="Overview"?"Your finances":page}</Txt></View>
@@ -317,8 +337,11 @@ function Connected({base,session,logout}){
         </View>
         <View style={[S.row,{flexWrap:"wrap",justifyContent:wide?"flex-end":"space-between"}]}>
           {Number(b.balance)>0&&<Button secondary title="Record repayment" style={{minHeight:42}} onPress={()=>setSheet({kind:"repay",b})}/>}
-          <Pressable accessibilityRole="button" accessibilityLabel={"Edit "+b.person} onPress={()=>setSheet({kind:"friend-edit",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
-            <Icon name="create-outline" size={17}/><Txt style={S.link}>Edit</Txt>
+          {Number(b.repaid)>0&&<Pressable accessibilityRole="button" accessibilityLabel={"Edit repaid amount for "+b.person} onPress={()=>setSheet({kind:"repayment-history",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
+            <Icon name="cash-outline" size={17}/><Txt style={S.link}>Edit repaid amount</Txt>
+          </Pressable>}
+          <Pressable accessibilityRole="button" accessibilityLabel={"Edit name of "+b.person} onPress={()=>setSheet({kind:"friend-edit",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
+            <Icon name="create-outline" size={17}/><Txt style={S.link}>Edit name</Txt>
           </Pressable>
           {b.archived?<Pressable accessibilityRole="button" accessibilityLabel={"Restore "+b.person} onPress={()=>setSheet({kind:"friend-restore",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
             <Icon name="arrow-undo-outline" size={17}/><Txt style={S.link}>Restore</Txt>
@@ -630,9 +653,36 @@ function EntryForm({sheet,api,after,close}){
   </Dialog>;
 }
 
+function RepaymentHistory({b,api,close,select}){
+  const [rows,setRows]=useState([]),[loading,setLoading]=useState(true),[error,setError]=useState(""),[attempt,setAttempt]=useState(0);
+  useEffect(()=>{let alive=true;setLoading(true);setError("");
+    (async()=>{try{
+      const data=await api("/settlements?person="+encodeURIComponent(b.person));
+      if(alive)setRows(data.repayments||[]);
+    }catch(e){if(alive)setError(e.message);}finally{if(alive)setLoading(false);}})();
+    return()=>{alive=false;};
+  },[api,b.person,attempt]);
+  return <Dialog title="Edit repaid amount" sub={b.person} close={close} busy={false}>
+    <Card style={{gap:8}}>
+      <View style={S.row}><Txt style={{flex:1}}>Total repaid</Txt><Txt style={S.h3}>{money(b.repaid)}</Txt></View>
+      <View style={S.row}><Txt style={{flex:1}}>Outstanding balance</Txt><Txt style={S.label}>{money(b.balance)}</Txt></View>
+    </Card>
+    <Txt style={S.muted}>Choose the individual repayment to correct. Totals update automatically. Repayments linked to hidden payments are not shown until restored.</Txt>
+    {loading?<ActivityIndicator color={C.accent}/>:error?<><ErrorLine text={error}/><Button secondary title="Retry" onPress={()=>setAttempt(v=>v+1)}/></>:
+      rows.length?rows.map(r=><Card key={String(r.id)} style={{gap:10}}>
+        <View style={S.row}><View style={{flex:1,minWidth:0,gap:3}}>
+          <Txt style={S.h3}>{money(r.amount)}</Txt>
+          <Txt style={S.muted}>{r.source_transaction_id?sourceLabel(r)+" linked credit":"Manual repayment"} · {dateLabel(r.occurred_at)}</Txt>
+          {!!r.note&&<Txt style={S.muted}>{r.note}</Txt>}
+        </View><Button secondary title="Edit amount" icon="create-outline" onPress={()=>select(r)}/></View>
+      </Card>):<Empty icon="receipt-outline" title="No visible repayments" body="There are no visible repayment records to edit."/>}
+    <Button secondary title="Close" onPress={close}/>
+  </Dialog>;
+}
+
 function Editor({sheet,setSheet,api,month,after}){
   const {kind,t,b,r,id}=sheet;
-  const [amount,setAmount]=useState(b?.budget_limit?String(b.budget_limit):""),[note,setNote]=useState(""),
+  const [amount,setAmount]=useState(kind==="repayment-edit"?String(r.amount):b?.budget_limit?String(b.budget_limit):""),[note,setNote]=useState(""),
     [busy,setBusy]=useState(false),[error,setError]=useState("");
   const [details,setDetails]=useState(null),[friends,setFriends]=useState([]),[selected,setSelected]=useState([]),
     [newName,setNewName]=useState(""),[includeMe,setIncludeMe]=useState(true),[method,setMethod]=useState("equal"),
@@ -701,6 +751,25 @@ function Editor({sheet,setSheet,api,month,after}){
       </>}
     </>}
   </Dialog>;
+  if(kind==="repayment-history")return <RepaymentHistory b={b} api={api} close={close} select={r=>setSheet({kind:"repayment-edit",b,r})}/>;
+  if(kind==="repayment-edit"){
+    const linked=!!r.source_transaction_id;
+    const valid=validAmount(amount);
+    const max=Math.max(Number(r.amount),Number(r.amount)+Number(b.balance));
+    const unchanged=Number(amount)===Number(r.amount);
+    const projected=Number(b.balance)+Number(r.amount)-Number(amount);
+    return <Dialog title="Edit repayment amount" sub={b.person+" · "+dateLabel(r.occurred_at)} close={close} busy={busy}>
+      <Card style={{gap:6}}><Txt style={S.muted}>Original recorded repayment</Txt><Txt style={S.h2}>{money(r.amount)}</Txt><Txt style={S.muted}>{linked?sourceLabel(r)+" linked credit":"Manual repayment"}</Txt></Card>
+      <Field label="Corrected amount (₹)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad" editable={!busy} maxLength={15}/>
+      {valid&&<View style={S.row}><Txt style={{flex:1}}>Estimated new balance</Txt><Txt style={S.label}>{money(projected)}</Txt></View>}
+      {valid&&Number(amount)>max&&<Txt style={S.error}>Maximum current correction is {money(max)}. Existing overpayments can only be reduced.</Txt>}
+      {linked?<Txt style={S.muted}>Saving also corrects the amount of the linked incoming credit. Original Gmail details are preserved; the real payment does not change.</Txt>:<Txt style={S.muted}>Only this repayment amount and calculated friend balances will change. Other payments, notes and dates stay the same.</Txt>}
+      <ErrorLine text={error}/>
+      <Button title={busy?"Saving…":"Save corrected amount"} icon="checkmark-outline" disabled={busy||!valid||unchanged||Number(amount)>max}
+        onPress={()=>run(()=>api("/settlements/"+encodeURIComponent(r.id),"PATCH",{amount:amount.trim(),expectedAmount:String(r.amount),person:b.person,expectedSource:r.source_transaction_id??null}),"Repayment amount updated.")}/>
+      <Button secondary title="Back to repayments" disabled={busy} onPress={()=>setSheet({kind:"repayment-history",b})}/>
+    </Dialog>;
+  }
   if(kind==="friend-edit")return <Dialog title="Edit friend" sub={b.person} close={close} busy={busy}>
     <Field label="Friend name" value={friendName} onChangeText={setFriendName} maxLength={120} editable={!busy} autoCapitalize="words"/>
     <Txt style={S.muted}>This changes the name in all saved splits and repayments. Amounts and original FamApp transaction details stay the same. Use the sender name on the incoming payment for repayment suggestions.</Txt>

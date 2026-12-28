@@ -128,9 +128,13 @@ module.exports = function installFeatures(app, pool) {
     function ensureFriendSchema() {
         if (!friendSchemaPromise) {
             friendSchemaPromise = (async()=>{
+                // Avoid running DDL and waiting on the migration lock on each Vercel cold start.
+                const check = await pool.query("SELECT to_regclass('friend_archive') IS NOT NULL AS ready");
+                if (check.rows[0].ready) return;
                 const client = await pool.connect();
                 try {
                     await client.query("BEGIN");
+                    await boundFriendTransaction(client);
                     await client.query("SELECT pg_advisory_xact_lock(7216543003::bigint)");
                     await client.query(`CREATE TABLE IF NOT EXISTS friend_archive (
                         person TEXT PRIMARY KEY,
@@ -192,6 +196,19 @@ module.exports = function installFeatures(app, pool) {
         return error;
     }
 
+    async function boundFriendTransaction(client) {
+        // Transaction-local limits do not affect Gmail sync or other pooled connections.
+        await client.query("SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '6s'");
+    }
+    function friendFailure(res,e) {
+        if (e.friendStatus) return res.status(e.friendStatus).json({message:e.message});
+        if (e.code==="55P03" || e.code==="40P01" || e.code==="57014")
+            return res.status(409).json({message:"The database is busy. Refresh the list, then try again."});
+        if (e.code==="22003" || e.code==="22001")
+            return res.status(400).json({message:"That value is too large for the ledger."});
+        return fail(res,e);
+    }
+
     // Keep rename and archive atomic relative to split and settlement writes.
     // NOWAIT avoids a lock cycle with a concurrent split/repayment transaction.
     async function friendMutation(req,res,work) {
@@ -203,6 +220,7 @@ module.exports = function installFeatures(app, pool) {
             await ensureFriendSchema();
             client = await pool.connect();
             await client.query("BEGIN");
+            await boundFriendTransaction(client);
             await client.query("LOCK TABLE expense_shares, settlements, friend_archive IN EXCLUSIVE MODE NOWAIT");
             const current = (await client.query(friendBalanceSQL +
                 " WHERE b.person=$1",[person])).rows[0];
@@ -211,10 +229,7 @@ module.exports = function installFeatures(app, pool) {
             res.json(result);
         } catch(e) {
             if (client) await client.query("ROLLBACK").catch(()=>{});
-            if (e.friendStatus) return res.status(e.friendStatus).json({message:e.message});
-            if (e.code==="55P03" || e.code==="40P01")
-                return res.status(409).json({message:"Another financial update is in progress. Try again shortly."});
-            fail(res,e);
+            friendFailure(res,e);
         } finally {
             if (client) client.release();
         }
@@ -261,11 +276,132 @@ module.exports = function installFeatures(app, pool) {
         return {person,archived:true};
     }));
 
-    app.post("/friends/restore", (req,res) => friendMutation(req,res,async(client,current,person)=>{
-        if (!current) throw friendError(404,"Friend no longer exists. Refresh the list.");
-        await client.query("DELETE FROM friend_archive WHERE person=$1",[person]);
-        return {person,archived:false};
-    }));
+    // Restore is only a list preference. No balance aggregation, ledger-wide
+    // locks, or financial updates are required; deleting a missing marker is safe.
+    app.post("/friends/restore", async (req,res) => {
+        const person=req.body?.person;
+        if (typeof person!=="string" || !person.trim() || person.length>120)
+            return res.status(400).json({message:"Choose a valid friend."});
+        const started=Date.now();
+        let client;
+        try {
+            await ensureFriendSchema();
+            client=await pool.connect();
+            await client.query("BEGIN");
+            await boundFriendTransaction(client);
+            await client.query("DELETE FROM friend_archive WHERE person=$1",[person]);
+            await client.query("COMMIT");
+            res.json({person,archived:false});
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            friendFailure(res,e);
+        } finally {
+            if(client)client.release();
+            console.log("Friend restore duration ms:",Date.now()-started);
+        }
+    });
+
+    // The aggregate repaid amount is derived from these individual records.
+    // Do not expose details of repayments linked to PIN-protected hidden credits.
+    app.get("/settlements", async (req,res) => {
+        const person=req.query?.person;
+        if (typeof person!=="string" || !person.trim() || person.length>120)
+            return res.status(400).json({message:"Choose a valid friend."});
+        try {
+            await ensureSchema();
+            const result=await pool.query(
+                `SELECT p.id::text,p.person,p.amount::text,p.note,p.occurred_at,
+                        p.source_transaction_id,t.entry_source
+                   FROM settlements p LEFT JOIN transactions t
+                     ON t.transaction_id=p.source_transaction_id
+                  WHERE p.person=$1 AND (p.source_transaction_id IS NULL
+                      OR (t.transaction_id IS NOT NULL AND NOT t.hidden))
+                  ORDER BY p.occurred_at DESC,p.id DESC`,[person]
+            );
+            res.json({repayments:result.rows});
+        } catch(e) { friendFailure(res,e); }
+    });
+
+    const validRepaymentAmount=value=>typeof value==="string" &&
+        /^\d{1,12}(\.\d{1,2})?$/.test(value) && Number(value)>0;
+    const repaymentRowSQL="SELECT id::text,person,amount::text,source_transaction_id FROM settlements WHERE id=$1";
+    app.patch("/settlements/:id", async (req,res) => {
+        const id=req.params.id;
+        const {amount,expectedAmount,person,expectedSource}=req.body||{};
+        if (!/^\d{1,19}$/.test(id) || !validRepaymentAmount(amount) ||
+            !validRepaymentAmount(expectedAmount) ||
+            typeof person!=="string" || !person.trim() || person.length>120 ||
+            !(expectedSource===null || typeof expectedSource==="string" && expectedSource.length>0 && expectedSource.length<=500))
+            return res.status(400).json({message:"Enter a valid repayment amount, up to two decimal places."});
+        let client;
+        try {
+            await ensureSchema();
+            client=await pool.connect();
+            await client.query("BEGIN");
+            await boundFriendTransaction(client);
+
+            // Repayment matching and transaction deletion lock the incoming
+            // transaction first. Preserve that order and re-read the repayment
+            // after taking locks so a concurrent rename/link cannot be overwritten.
+            const initial=(await client.query(repaymentRowSQL,[id])).rows[0];
+            if (!initial) throw friendError(404,"Repayment no longer exists. Refresh the list.");
+            if (initial.person!==person || Number(initial.amount)!==Number(expectedAmount) ||
+                initial.source_transaction_id!==expectedSource)
+                throw friendError(409,"Repayment changed. Reopen it before editing.");
+            let credit;
+            if (initial.source_transaction_id!==null) {
+                credit=(await client.query(
+                    "SELECT transaction_id,type,amount::text,hidden FROM transactions WHERE transaction_id=$1 FOR UPDATE NOWAIT",
+                    [initial.source_transaction_id])).rows[0];
+                if (!credit || credit.hidden)
+                    throw friendError(404,"Linked payment is unavailable. Restore hidden payments before editing.");
+                if (credit.type!=="CREDIT" || Number(credit.amount)!==Number(initial.amount))
+                    throw friendError(409,"This repayment does not match its linked credit. Review the original records first.");
+            }
+            // Lock financial writers only while validating and saving the correction.
+            // NOWAIT avoids indefinite waits or lock cycles with split/match operations.
+            await client.query("LOCK TABLE expense_shares IN SHARE MODE NOWAIT");
+            await client.query("LOCK TABLE settlements IN SHARE ROW EXCLUSIVE MODE NOWAIT");
+            const current=(await client.query(repaymentRowSQL+" FOR UPDATE",[id])).rows[0];
+            if (!current || current.person!==person || Number(current.amount)!==Number(expectedAmount) ||
+                current.source_transaction_id!==expectedSource)
+                throw friendError(409,"Repayment changed. Reopen it before editing.");
+
+            // Corrections must not create or increase an overpayment. An existing
+            // overpayment can still be corrected downwards.
+            const limit=(await client.query(
+                `SELECT GREATEST($2::numeric,$2::numeric+
+                    COALESCE((SELECT SUM(owed_amount) FROM expense_shares WHERE person=$1),0)-
+                    COALESCE((SELECT SUM(amount) FROM settlements WHERE person=$1),0))::text AS max_amount`,
+                [person,current.amount])).rows[0];
+            if (Number(amount)>Number(limit.max_amount))
+                throw friendError(400,"Corrected repayment exceeds the amount owed (maximum ₹"+limit.max_amount+").");
+
+            if (credit && Number(amount)!==Number(current.amount)) {
+                // Only this explicit correction flow can edit a linked credit.
+                // Preserve the original imported amount/date and bump its edit
+                // version exactly as the ordinary transaction editor does.
+                const updated=await client.query(
+                    `UPDATE transactions SET
+                        original_import=CASE WHEN entry_source='GMAIL' AND original_import IS NULL
+                            THEN jsonb_build_object('amount',amount::text,'person',person,'occurred_at',occurred_at,'type',type)
+                            ELSE original_import END,
+                        amount=$2::numeric,edit_version=edit_version+1
+                      WHERE transaction_id=$1 AND type='CREDIT' AND NOT hidden RETURNING transaction_id`,
+                    [credit.transaction_id,amount]);
+                if (!updated.rowCount) throw friendError(409,"Linked transaction changed. Reopen the repayment.");
+            }
+            const updated=await client.query(
+                "UPDATE settlements SET amount=$2::numeric WHERE id=$1 RETURNING id::text,person,amount::text",
+                [id,amount]);
+            if(!updated.rowCount)throw friendError(409,"Repayment changed. Reopen it before editing.");
+            await client.query("COMMIT");
+            res.json({...updated.rows[0],previousAmount:current.amount,linked:!!credit});
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            friendFailure(res,e);
+        } finally {if(client)client.release();}
+    });
 
     app.get("/repayment-matches", async (req, res) => {
         try {

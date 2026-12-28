@@ -17,7 +17,7 @@ receipts, and provides expense tracking, budgeting and shared expense management
 - Delete transactions with confirmation and protection against Gmail re-import
 - Equal and custom expense splitting
 - Outstanding balances and repayment matching
-- Friend name editing and reversible removal of settled friends
+- Friend name editing, individual repayment corrections, and reversible removal of settled friends
 - Personal spending analytics
 - Monthly category budgets
 - Android background push notifications
@@ -41,8 +41,9 @@ can also change direction (expense or received). Imported Gmail payment directio
 and transaction IDs remain immutable. The first amount/name/date correction of
 an imported payment saves its original details separately and displays them in
 the transaction detail view. Later edits do not overwrite that original record.
-Transactions with existing expense shares or linked repayments allow category
-and note changes only; the backend protects the linked financial records.
+The ordinary transaction editor allows only category and note changes for
+transactions with existing expense shares or linked repayments. Use the Friends
+repayment editor to deliberately correct a linked incoming credit and its repayment together.
 Hidden entries must be restored through the PIN-protected vault before editing.
 Concurrent edits reject stale form versions rather than silently overwriting changes.
 
@@ -67,11 +68,20 @@ The backend initializes the required visibility column, deletion-marker table an
 
 ## Friend management
 
-Open **Friends** to edit or delete a friend. **Edit** changes their name in
+Open **Friends** to manage a friend. **Edit name** changes their name in
 existing expense shares and recorded repayments in one database transaction;
 it does not change amounts, the original Gmail payment sender, or linked
 transaction IDs. Matching incoming credits uses the updated friend name.
 Names that conflict with another friend are rejected rather than merged.
+
+**Edit repaid amount** shows the individual recorded repayments for a friend.
+Choose a record and enter the corrected amount (positive, at most two decimal
+places). Outstanding balances and totals recalculate automatically. For a manual
+repayment, only the selected record changes; for a linked incoming credit, its
+amount is corrected in the same database transaction, preserving its source,
+original Gmail import, date, notes and ID. This changes tracker records, not real
+payments. Hidden linked credits must be restored before editing. Corrections
+cannot create or increase an overpayment; stale edits are rejected.
 
 **Delete** removes only a zero-balance friend from the active list and saved
 friend suggestions. It keeps all expense splits, settlements, transactions
@@ -79,6 +89,12 @@ and financial totals. Use **Show deleted friends → Restore** to return a
 friend to the list. If the friend's totals change, they reappear automatically.
 The backend enforces zero balance and the access key; the app never deletes
 financial rows through the friend-removal action.
+
+Restore removes only the archive marker, without scanning or locking the
+financial ledger. The UI updates after server confirmation and refreshes in
+the background. Ordinary requests have a 20-second client deadline (manual
+Gmail sync has 120 seconds). A timeout does not prove a write failed: refresh
+before retrying. Cold starts or database connectivity can still cause delays.
 
 ## Gmail sync health and recovery
 
