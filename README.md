@@ -7,6 +7,7 @@ budgeting and shared expense management.
 ## Features
 
 - Automated Gmail transaction synchronization
+- Gmail sync health monitor with last success, expected next run, overdue warnings and Android authorization-failure alerts
 - Transaction history, search and filtering
 - Expense categories and payment notes
 - PIN-protected hidden payments in Settings, without changing financial totals
@@ -29,6 +30,49 @@ Open a transaction from Overview or Transactions to hide or delete it.
 Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. PINs are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. Choose a longer PIN for stronger protection. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Use **Change PIN** with your current PIN, or **Forgot PIN?** with the private one-time recovery code shown on setup. Save that code separately. Changing or resetting the PIN invalidates previous vault tokens and replaces the recovery code. Neither the PIN nor recovery code is stored in plaintext. If you lose both, the app cannot recover hidden payments. Existing legacy passwords can be converted via Change PIN.
 
 The backend initializes the required visibility column, deletion-marker table and vault table automatically on the existing PostgreSQL database, retrying initialization after temporary connection failures.
+
+## Gmail sync health and recovery
+
+Open **Settings → Gmail sync health** to see the last completed Gmail import,
+last attempt, estimated next automatic sync (15-minute interval), and last
+import counts. The status is stored in a separate PostgreSQL table and stays
+accurate across serverless restarts. The app polls it each minute while open
+and when brought to the foreground.
+
+A failed authorization or missing OAuth configuration triggers an Android alert
+at the next sync attempt, if push notifications are registered. Once Expo
+accepts an alert, it does not queue another for the same unresolved incident.
+A failed enqueue can retry after 15 minutes. A successful sync clears the incident.
+An accepted Expo ticket is not a delivery guarantee. The monitor cannot send
+alerts when Vercel never invokes the backend or the database is unreachable;
+instead the app reports overdue/unavailable status when it can check again.
+
+If authorization is rejected, no transactions need to be deleted and no APK
+rebuild is required to restore the Gmail connection. Reauthorize the **Personal**
+mode OAuth Web client using its saved JSON (never upload it to GitHub). In Google
+Cloud, ensure the authorized redirect URI is
+`http://localhost:3000/oauth2callback`. On macOS, from the local linked backend
+directory, with port 3000 free, run:
+
+```bash
+node reauthorizeGmail.js "/path/to/client_secret.json" --update-vercel famexpense-backend bharadwaj16
+```
+
+Use your own Vercel project and team if deploying a separate copy. The helper
+opens Google's consent screen, requests only Gmail read-only access, verifies
+a new refresh token against Gmail and saves a private token backup under
+`~/FamExpenseBackups`. It updates the three Google production variables using
+stdin so secrets are not printed or passed in command-line arguments. Without
+`--update-vercel PROJECT SCOPE`, it only performs local authorization. Do not
+share the token, JSON, or backup. After successful updates, redeploy:
+
+```bash
+npx vercel@latest deploy --prod
+```
+
+Then tap Sync FamApp emails and confirm the health status becomes green.
+Public OAuth routes stay blocked. The monitor does not automatically renew
+revoked authorization or change the current Gmail account.
 
 ## Tech Stack
 
@@ -89,5 +133,3 @@ by Neelisetty Venkata Sai Bharadwaj.
 [Open FamExpenseTracker](https://famexpense-tracker.vercel.app)
 
 Personal application. Access key required.
-
-

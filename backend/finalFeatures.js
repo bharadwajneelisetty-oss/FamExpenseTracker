@@ -526,7 +526,7 @@ module.exports = function installFeatures(app, pool) {
         }
     });
 
-    async function notifyExpense() {
+    async function notifyDevice(title, body) {
 
         try {
             await ensureSchema();
@@ -537,7 +537,7 @@ module.exports = function installFeatures(app, pool) {
                 )
             ).rows[0];
 
-            if (!row) return;
+            if (!row) return false;
 
             const headers = {
                 "Content-Type": "application/json"
@@ -555,8 +555,8 @@ module.exports = function installFeatures(app, pool) {
                     signal: AbortSignal.timeout(10000),
                     body: JSON.stringify({
                         to: row.token,
-                        title: "New expense",
-                        body: "Open FamExpenseTracker to review your payment.",
+                        title,
+                        body,
                         channelId: "expenses",
                         sound: "default"
                     })
@@ -576,16 +576,26 @@ module.exports = function installFeatures(app, pool) {
                 console.log(
                     "Push could not be queued. Check Expo/FCM setup."
                 );
+                return false;
             }
+            return true;
 
         } catch (e) {
             console.log("Push delivery attempt failed.");
+            return false;
         }
     }
+
+    function notifyExpense() {
+        return notifyDevice("New expense", "Open FamExpenseTracker to review your payment.");
+    }
+
+    notifyExpense.notifySyncFailure = () => notifyDevice(
+        "Gmail sync paused",
+        "Open FamExpenseTracker Settings for Gmail reconnection instructions."
+    );
 
     notifyExpense.ensureSchema = ensureSchema;
     Object.defineProperty(notifyExpense,"schema",{get:ensureSchema});
     return notifyExpense;
 };
-
-

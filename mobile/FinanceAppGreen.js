@@ -1,6 +1,6 @@
 import React,{useState,useEffect,useMemo,useRef,useCallback} from "react";
 import {Image,View,Text,TextInput,Pressable,ScrollView,FlatList,Modal,Switch,
-  ActivityIndicator,StyleSheet,Platform,StatusBar,AppState,useWindowDimensions} from "react-native";
+  ActivityIndicator,StyleSheet,Platform,StatusBar,AppState,Linking,useWindowDimensions} from "react-native";
 import * as SecureStore from "expo-secure-store";
 import Constants from "expo-constants";
 import {Ionicons} from "@expo/vector-icons";
@@ -26,6 +26,18 @@ const shift=(m,n)=>{const [y,v]=m.split("-").map(Number);return new Date(Date.UT
 const dateLabel=d=>new Date(d).toLocaleString("en-IN",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"});
 const sum=(rows,f)=>rows.reduce((t,r)=>t+Number(f(r)||0),0);
 const personal=t=>Number(t.personal_amount??t.amount);
+const syncDate=value=>value?new Date(value).toLocaleString("en-IN",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"})+" IST":"Not recorded";
+const syncStates={
+  healthy:{title:"Gmail connected",color:C.green,icon:"checkmark-circle-outline",detail:"The last Gmail import completed successfully."},
+  syncing:{title:"Sync in progress",color:C.accent,icon:"sync-outline",detail:"Checking Gmail for new payments."},
+  authentication_failed:{title:"Reconnect Gmail",color:C.red,icon:"alert-circle-outline",detail:"Google rejected the saved authorization. New payments will not import until Gmail is reconnected."},
+  configuration_missing:{title:"Gmail setup required",color:C.red,icon:"alert-circle-outline",detail:"One or more Google OAuth credentials are missing or invalid."},
+  failed:{title:"Last sync failed",color:C.red,icon:"alert-circle-outline",detail:"Try syncing again. If the problem continues, check your backend logs."},
+  overdue:{title:"Sync overdue",color:C.amber,icon:"time-outline",detail:"A successful import or automatic sync is overdue. Check the backend schedule."},
+  unknown:{title:"Waiting for first sync",color:C.muted,icon:"time-outline",detail:"No Gmail synchronization result has been recorded yet."},
+  unavailable:{title:"Health status unavailable",color:C.amber,icon:"cloud-offline-outline",detail:"The health endpoint could not be reached. Any timestamps shown are last known values."}
+};
+const syncWarnings=new Set(["authentication_failed","configuration_missing","failed","overdue"]);
 const validAmount=s=>/^\d{1,12}(\.\d{1,2})?$/.test(String(s).trim())&&Number(s)>0;
 
 function BrandMark({size=47}){
@@ -131,10 +143,31 @@ function Connected({base,session,logout}){
   const [search,setSearch]=useState(""),[filter,setFilter]=useState("All"),[busy,setBusy]=useState(false),
     [error,setError]=useState(""),[notice,setNotice]=useState(""),[sheet,setSheet]=useState(null),[lastSync,setLastSync]=useState(new Date()),[lastSettlement,setLastSettlement]=useState(null);
   const [vaultOpen,setVaultOpen]=useState(false);
+  const [health,setHealth]=useState(null),[healthUnavailable,setHealthUnavailable]=useState(false);
+  const [reconnectGuide,setReconnectGuide]=useState(false);
+  const healthRequest=useRef(0);
+  const healthStatus=healthUnavailable?"unavailable":health?.status||"unknown";
+  const healthInfo=syncStates[healthStatus]||syncStates.unknown;
   const closeVault=useCallback(()=>setVaultOpen(false),[]);
   const syncing=useRef(false),requestId=useRef(0),budgetRequest=useRef(0);
   const knownIds=useRef(new Set(session.initial.map(t=>t.transaction_id)));
   const api=useCallback((path,method,body,hiddenToken)=>request(base,session.key,path,method,body,hiddenToken),[base,session.key]);
+  const refreshHealth=useCallback(async()=>{
+    const id=++healthRequest.current;
+    try{
+      const data=await api("/sync/health");
+      if(!data||!Object.prototype.hasOwnProperty.call(syncStates,data.status))throw Error("Unknown health response");
+      if(id===healthRequest.current){setHealth(data);setHealthUnavailable(false);}
+    }catch{
+      if(id===healthRequest.current)setHealthUnavailable(true);
+    }
+  },[api]);
+  useEffect(()=>{
+    refreshHealth();
+    const timer=setInterval(refreshHealth,60000);
+    const subscription=AppState.addEventListener("change",state=>{if(state==="active")refreshHealth();});
+    return()=>{clearInterval(timer);subscription.remove();healthRequest.current++;};
+  },[refreshHealth]);
   const refresh=useCallback(async()=>{
     const id=++requestId.current;
     const jobs=await Promise.allSettled([api("/transactions"),api("/balances"),api("/repayment-matches")]);
@@ -156,7 +189,13 @@ function Connected({base,session,logout}){
   }catch(e){if(id===budgetRequest.current)setError(e.message);}},[api,budgetMonth]);
   useEffect(()=>{setBudget([]);return()=>{budgetRequest.current++;};},[budgetMonth]);
   useEffect(()=>{if(page==="Budgets")loadBudget();},[page,loadBudget,tx]);
-  async function sync(){if(syncing.current)return;syncing.current=true;setBusy(true);setNotice("");try{const r=await api("/sync","POST");await refresh();setNotice("Synced · "+r.inserted+" new transactions");}catch(e){setError(e.message);}finally{syncing.current=false;setBusy(false);}}
+  async function sync(){
+    if(syncing.current)return;
+    syncing.current=true;setBusy(true);setNotice("");setError("");
+    try{const r=await api("/sync","POST");await refresh();setNotice("Synced · "+r.inserted+" new transactions");}
+    catch(e){setError(e.status===409?"A Gmail sync is already running. Try again shortly.":e.message);}
+    finally{await refreshHealth();syncing.current=false;setBusy(false);}
+  }
   const monthly=useMemo(()=>tx.filter(t=>month==="all"||monthOf(t.occurred_at)===month),[tx,month]);
   const totalsRows=[...monthly,...hiddenSummary.filter(t=>month==="all"||t.month===month)];
   const spending=totalsRows.filter(t=>t.type==="DEBIT"),paid=sum(spending,t=>t.amount),mine=sum(spending,personal),
@@ -271,9 +310,43 @@ function Connected({base,session,logout}){
       const token=(await N.getExpoPushTokenAsync({projectId})).data;await api("/push-device","PUT",{token});setNotice("Notifications registered.");
     }catch(e){setError(e.message);}finally{setBusy(false);}
   }
+  function healthCard(){
+    const needsReconnect=healthStatus==="authentication_failed"||healthStatus==="configuration_missing";
+    const next=health?.nextExpectedAt?Date.parse(health.nextExpectedAt):NaN;
+    const nextLabel=Number.isFinite(next)&&next>Date.now()?syncDate(health.nextExpectedAt):
+      Number.isFinite(next)?"Expected "+syncDate(health.nextExpectedAt)+" (awaiting run)":"Awaiting first scheduled run";
+    return <Card style={{gap:14}}>
+      <Heading title="Gmail sync health" sub="Automatic imports from FamApp"/>
+      {!health&&!healthUnavailable?<View style={S.row}><ActivityIndicator color={C.accent}/><Txt style={S.muted}>Checking sync status…</Txt></View>:
+        <View style={[S.healthStatus,{borderColor:healthInfo.color}]} accessibilityLiveRegion="polite">
+          <Icon name={healthInfo.icon} size={26} color={healthInfo.color}/>
+          <View style={{flex:1,gap:3}}><Txt style={[S.h3,{color:healthInfo.color}]}>{healthInfo.title}</Txt>
+            <Txt style={S.muted}>{healthInfo.detail}</Txt></View>
+        </View>}
+      <View style={S.healthRows}>
+        <View style={S.healthRow}><Txt style={S.muted}>Last successful import</Txt><Txt style={S.healthValue}>{syncDate(health?.lastSuccessAt)}</Txt></View>
+        <View style={S.healthRow}><Txt style={S.muted}>Last attempt</Txt><Txt style={S.healthValue}>{syncDate(health?.lastAttemptAt)}</Txt></View>
+        <View style={S.healthRow}><Txt style={S.muted}>Next automatic sync (estimated)</Txt><Txt style={S.healthValue}>{nextLabel}</Txt></View>
+        <View style={S.healthRow}><Txt style={S.muted}>Automatic interval</Txt><Txt style={S.healthValue}>{health?.intervalMinutes||15} minutes</Txt></View>
+        {health?.lastResult&&<View style={S.healthRow}><Txt style={S.muted}>Last import results</Txt><Txt style={S.healthValue}>{health.lastResult.inserted||0} new · {health.lastResult.emailsChecked||0} checked</Txt></View>}
+      </View>
+      {health?.scheduleOverdue&&healthStatus!=="overdue"&&<Txt style={{color:C.amber}}>Automatic sync is overdue, even if manual sync is working.</Txt>}
+      {health?.alertQueuedAt&&needsReconnect&&<Txt style={S.muted}>An Android alert was queued at {syncDate(health.alertQueuedAt)}.</Txt>}
+      <Button title={busy?"Working…":"Sync FamApp emails"} icon="sync-outline" disabled={busy} onPress={sync}/>
+      {!needsReconnect&&<Button secondary title={reconnectGuide?"Hide reconnection instructions":"How to reconnect Gmail"} icon={reconnectGuide?"chevron-up":"help-circle-outline"} onPress={()=>setReconnectGuide(v=>!v)}/>}
+      {(reconnectGuide||needsReconnect)&&<View style={{gap:8}}>
+        <Txt style={S.label}>Reconnect on your Mac</Txt>
+        <Txt style={S.muted}>1. Use your Personal mode Google OAuth client to authorize Gmail again.</Txt>
+        <Txt style={S.muted}>2. Update the three Google OAuth secrets in the Vercel backend and redeploy.</Txt>
+        <Txt style={S.muted}>3. Return here and tap Sync FamApp emails.</Txt>
+        <Button secondary title="Open recovery guide" icon="open-outline" onPress={()=>Linking.openURL("https://github.com/bharadwajneelisetty-oss/FamExpenseTracker#gmail-sync-health-and-recovery").catch(()=>setError("Could not open the recovery guide."))}/>
+      </View>}
+      <Txt style={S.muted}>Android alerts require registered notifications. If the scheduler or database is offline, the app may only show an overdue or unavailable status.</Txt>
+    </Card>;
+  }
   function settings(){return <View style={{gap:14}}>
-    <Card style={{gap:12}}><Heading title="Connection" sub="Your private local PostgreSQL-backed API"/><Txt style={S.muted}>Last refresh: {lastSync.toLocaleTimeString("en-IN")}</Txt>
-      <Button title={busy?"Working…":"Sync FamApp emails"} icon="sync-outline" disabled={busy} onPress={sync}/></Card>
+    {healthCard()}
+    <Card style={{gap:8}}><Heading title="Connection" sub="Your private cloud PostgreSQL-backed API"/><Txt style={S.muted}>App data refreshed: {lastSync.toLocaleTimeString("en-IN")}</Txt></Card>
     <Card style={{gap:12}}><Heading title="Notifications" sub={web?"Manage alerts for your registered Android device.":"Real background alerts need an Android build and FCM credentials."}/>
       {!web&&<Button title="Enable Android notifications" disabled={busy} onPress={()=>push(true)}/>}<Button secondary title="Disable registered notifications" disabled={busy} onPress={()=>push(false)}/></Card>
     <Card style={{gap:12}}><Heading title="Privacy" sub="Keep selected payments out of regular activity."/>
@@ -289,7 +362,9 @@ function Connected({base,session,logout}){
   </View>;
   return <View style={[S.shell,{flexDirection:wide?"row":"column"}]}>{wide&&menu}
     <View style={[{flex:1,minWidth:0,maxWidth:wide?1100:undefined,width:"100%",alignSelf:"center"},web&&{minHeight:0,alignSelf:wide?"stretch":"center"}]}>
-      {top}{error&&<View style={S.banner}><Txt style={S.error}>{error}</Txt><Pressable onPress={()=>setError("")}><Icon name="close" color={C.red}/></Pressable></View>}
+      {top}{page!=="Settings"&&syncWarnings.has(healthStatus)&&<Pressable accessibilityRole="button" accessibilityLabel="Gmail sync needs attention. Open Settings." onPress={()=>navigate("Settings")} style={[S.banner,{backgroundColor:C.card,borderWidth:1,borderColor:healthInfo.color}]}>
+        <Icon name={healthInfo.icon} color={healthInfo.color}/><Txt style={{color:healthInfo.color,flex:1,fontWeight:"600"}}>{healthInfo.title} · Open Settings</Txt><Icon name="chevron-forward" color={healthInfo.color}/>
+      </Pressable>}{error&&<View style={S.banner}><Txt style={S.error}>{error}</Txt><Pressable onPress={()=>setError("")}><Icon name="close" color={C.red}/></Pressable></View>}
       {notice&&<Pressable style={[S.banner,{backgroundColor:C.mint}]} onPress={()=>setNotice("")}><Txt style={{color:C.green,flex:1}}>{notice}</Txt><Icon name="close"/></Pressable>}
       {page==="Transactions"?transactions():<ScrollView style={web?{flex:1,minHeight:0}:undefined} contentContainerStyle={S.content} keyboardShouldPersistTaps="handled">
         {page==="Overview"?overview():page==="Friends"?friendsPage():page==="Budgets"?budgetsPage():settings()}
@@ -562,7 +637,7 @@ const S=StyleSheet.create({
   loginWrap:{flex:1,justifyContent:"center",alignItems:"center",padding:20},
   overlay:{flex:1,backgroundColor:"rgba(0,0,0,.75)",justifyContent:"center",alignItems:"center",padding:16},
   dialog:{backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:26,padding:20,width:"100%",maxWidth:540,maxHeight:"91%",gap:16},
+  healthStatus:{flexDirection:"row",gap:12,alignItems:"center",borderWidth:1,borderRadius:16,padding:14,backgroundColor:C.bg},
+  healthRows:{gap:12},healthRow:{gap:3},healthValue:{fontSize:14,fontWeight:"600",color:C.ink},
   error:{color:C.red,fontSize:13,lineHeight:18,flexShrink:1},banner:{flexDirection:"row",alignItems:"center",gap:10,backgroundColor:"#391F20",marginHorizontal:16,padding:12,borderRadius:12}
 });
-
-

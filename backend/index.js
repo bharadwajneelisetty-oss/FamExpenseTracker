@@ -2,6 +2,7 @@ const express = require("express");
 const pool = require("./db");
 const { splitAmounts } = require("./splitAmounts");
 const { google } = require("googleapis");
+const { createSyncHealth, configured, configurationError, classify, MESSAGES } = require("./syncHealth");
 
 
 const crypto = require("crypto");
@@ -78,6 +79,7 @@ app.use((req, res, next) => {
         (["GET", "PUT", "DELETE"].includes(req.method) && req.path === "/budgets") ||
         (req.method === "POST" && req.path === "/settlements") ||
         (req.method === "POST" && req.path === "/sync") ||
+        (req.method === "GET" && req.path === "/sync/health") ||
         (req.method === "GET" && req.path === "/sync/preview") ||
         (req.method === "DELETE" && /^\/settlements\/\d+$/.test(req.path));
 
@@ -109,7 +111,8 @@ const validSchedule =
     }
 
 
-    if (["/sync", "/sync/preview"].includes(req.path) &&
+    req.syncSource = validSchedule ? "scheduled" : "manual";
+    if (req.path === "/sync/preview" &&
         (!process.env.GOOGLE_REFRESH_TOKEN ||
          !process.env.GOOGLE_CLIENT_ID ||
          !process.env.GOOGLE_CLIENT_SECRET)) {
@@ -424,7 +427,7 @@ app.get("/sync/preview", async (req, res) => {
 let syncInProgress = false;
 
 
-async function syncTransactions() {
+async function syncTransactions(source) {
     await ensureFeatureSchema();
     const client = await pool.connect();
 
@@ -439,7 +442,10 @@ async function syncTransactions() {
             return { busy: true };
         }
 
-        return await syncTransactionsInner();
+        return await syncHealth.run(source, async () => {
+            if (!configured()) throw configurationError();
+            return syncTransactionsInner();
+        });
 
     } finally {
         try {
@@ -611,7 +617,7 @@ app.post("/sync", async (req, res) => {
 
     try {
 
-        const result = await syncTransactions();
+        const result = await syncTransactions(req.syncSource);
 
         if (result.busy) {
             return res.status(409).json(result);
@@ -621,9 +627,20 @@ app.post("/sync", async (req, res) => {
 
     } catch (error) {
 
-        console.log(error.message);
+        const kind = classify(error);
+        console.log("Gmail sync failed:", kind);
+        res.status(kind === "temporary" ? 500 : 503).json({
+            message: MESSAGES[kind], code: kind
+        });
+    }
+});
 
-        res.status(500).send("Sync failed");
+app.get("/sync/health", async (req, res) => {
+    try {
+        res.json(await syncHealth.read());
+    } catch {
+        console.log("Gmail sync health unavailable");
+        res.status(503).json({message: "Gmail sync health is temporarily unavailable."});
     }
 });
 
@@ -1331,7 +1348,6 @@ app.delete("/budgets", async (req, res) => {
 
 const notifyExpense = require("./finalFeatures")(app, pool);
 const ensureFeatureSchema = notifyExpense.ensureSchema;
+const syncHealth = createSyncHealth(pool, notifyExpense.notifySyncFailure);
 
 module.exports = app;
-
-
