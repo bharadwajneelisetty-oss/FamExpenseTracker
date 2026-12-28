@@ -2,14 +2,14 @@
 # Run interactively on the Mac, not on Vercel.
 set -euo pipefail
 umask 077
-PATH="/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@17/bin:/usr/local/bin:/usr/bin:/bin"
+PATH="/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/usr/bin:/bin"
 src=$(cd "$(dirname "$0")" && pwd)
 config="$HOME/.config/famexpense-backup"
 base="$HOME/FamExpenseBackups/automatic"
 label="com.famexpense.backup"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 for tool in pg_dump pg_restore age age-keygen python3; do
-  command -v "$tool" >/dev/null || { echo "Missing $tool. Install with Homebrew: brew install postgresql@17 age"; exit 1; }
+  command -v "$tool" >/dev/null || { echo "Missing $tool. Install with Homebrew: brew install postgresql@18 age"; exit 1; }
 done
 mkdir -p "$config" "$base" "$HOME/Library/LaunchAgents"
 chmod 700 "$config" "$base"

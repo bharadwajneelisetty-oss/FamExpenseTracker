@@ -131,7 +131,7 @@ Never commit backups, credentials or keys.
 Install Homebrew tools (the pg_dump major version must be at least the server version):
 
 ```bash
-brew install postgresql@17 age
+brew install postgresql@18 age
 bash scripts/setup-backup-mac.sh
 ```
 

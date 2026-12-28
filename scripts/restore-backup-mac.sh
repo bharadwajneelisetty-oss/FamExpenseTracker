@@ -2,7 +2,7 @@
 # Restore to a NEW EMPTY database only. Never replaces the live database.
 set -euo pipefail
 umask 077
-PATH="/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@17/bin:/usr/local/bin:/usr/bin:/bin"
+PATH="/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/usr/bin:/bin"
 config="$HOME/.config/famexpense-backup"
 backup="${1:-}"
 if [[ ! -f "$backup" ]]; then echo "Usage: restore-backup-mac.sh /path/to/backup.dump.age"; exit 1; fi

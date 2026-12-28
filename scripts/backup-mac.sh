@@ -2,7 +2,7 @@
 # Local encrypted PostgreSQL backup. No credentials or plaintext backups in Git.
 set -euo pipefail
 umask 077
-PATH="/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@17/bin:/usr/local/bin:/usr/bin:/bin"
+PATH="/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/usr/bin:/bin"
 base="$HOME/FamExpenseBackups/automatic"
 config="$HOME/.config/famexpense-backup"
 mkdir -p "$base"
