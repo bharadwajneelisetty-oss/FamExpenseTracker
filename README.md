@@ -249,7 +249,9 @@ to match your backend deployment.
 
 ## Project Status
 
-**Completed and deployed.** The web application and updated standalone Android APK use the cloud-hosted API and Neon PostgreSQL database. Gmail synchronization, background notification delivery, transaction hide/delete, and the hidden-payment PIN setup, change, and recovery flows have been manually tested. Scheduled synchronization does not require the development computer to stay on.
+**Completed and deployed — December 28, 2026.** The latest web application and signed standalone Android APK use the cloud-hosted API and Neon PostgreSQL database. The owner reports successful live testing of the new export, recovery, smart-category and friend-statement tools, as well as the updated Android APK. The local encrypted backup was successfully decrypted and read without restoring into production. All 44 backend regression tests passed before deployment; secret scans reported no leaks in the directory or 21-commit history at that time.
+
+Scheduled Gmail synchronization targets a 15-minute interval and does not require the development computer to stay on. Local encrypted backup scheduling does require an available Mac. The mobile dependency audit reported three moderate findings; no forced dependency changes were applied.
 
 Open the live web application below with your private access key. Android users can install a signed preview APK built with Expo EAS.
 
