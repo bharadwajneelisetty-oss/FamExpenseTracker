@@ -114,6 +114,150 @@ module.exports = function installFeatures(app, pool) {
         });
     };
 
+    // Isolate this migration from transaction login and Gmail imports.
+    let friendSchemaPromise;
+    function ensureFriendSchema() {
+        if (!friendSchemaPromise) {
+            friendSchemaPromise = (async()=>{
+                const client = await pool.connect();
+                try {
+                    await client.query("BEGIN");
+                    await client.query("SELECT pg_advisory_xact_lock(7216543003::bigint)");
+                    await client.query(`CREATE TABLE IF NOT EXISTS friend_archive (
+                        person TEXT PRIMARY KEY,
+                        owed NUMERIC NOT NULL,
+                        repaid NUMERIC NOT NULL
+                    )`);
+                    await client.query("COMMIT");
+                } catch(e) {
+                    await client.query("ROLLBACK").catch(()=>{});
+                    throw e;
+                } finally { client.release(); }
+            })().catch(e=>{friendSchemaPromise=undefined;throw e;});
+        }
+        return friendSchemaPromise;
+    }
+
+    // A removed friend is a reversible list preference, never a ledger deletion.
+    // The totals snapshot means a friend reappears automatically if activity changes.
+    const friendBalanceSQL = `
+        WITH owed AS (
+            SELECT person, SUM(owed_amount) AS total_owed
+            FROM expense_shares GROUP BY person
+        ), repaid AS (
+            SELECT person, SUM(amount) AS total_repaid
+            FROM settlements GROUP BY person
+        ), balances AS (
+            SELECT COALESCE(o.person,r.person) AS person,
+                   COALESCE(o.total_owed,0) AS owed,
+                   COALESCE(r.total_repaid,0) AS repaid,
+                   COALESCE(o.total_owed,0)-COALESCE(r.total_repaid,0) AS balance
+            FROM owed o FULL OUTER JOIN repaid r ON r.person=o.person
+        )
+        SELECT b.*, (b.balance=0) AS settled,
+               COALESCE(b.balance=0 AND a.owed=b.owed AND a.repaid=b.repaid,FALSE) AS archived
+        FROM balances b LEFT JOIN friend_archive a ON a.person=b.person
+    `;
+
+    app.get("/friends", async (req,res) => {
+        try {
+            await ensureFriendSchema();
+            const result = await pool.query(friendBalanceSQL +
+                " ORDER BY b.person");
+            res.json({friends:result.rows.filter(row=>!row.archived).map(row=>row.person)});
+        } catch(e) { fail(res,e); }
+    });
+
+    app.get("/balances", async (req,res) => {
+        try {
+            await ensureFriendSchema();
+            const result = await pool.query(friendBalanceSQL +
+                " ORDER BY b.balance DESC, b.person");
+            res.json({balances:result.rows});
+        } catch(e) { fail(res,e); }
+    });
+
+    function friendError(status,message) {
+        const error = new Error(message);
+        error.friendStatus = status;
+        return error;
+    }
+
+    // Keep rename and archive atomic relative to split and settlement writes.
+    // NOWAIT avoids a lock cycle with a concurrent split/repayment transaction.
+    async function friendMutation(req,res,work) {
+        const person = req.body?.person;
+        if (typeof person !== "string" || !person.trim() || person.length > 120)
+            return res.status(400).json({message:"Choose a valid friend."});
+        let client;
+        try {
+            await ensureFriendSchema();
+            client = await pool.connect();
+            await client.query("BEGIN");
+            await client.query("LOCK TABLE expense_shares, settlements, friend_archive IN EXCLUSIVE MODE NOWAIT");
+            const current = (await client.query(friendBalanceSQL +
+                " WHERE b.person=$1",[person])).rows[0];
+            const result = await work(client,current,person);
+            await client.query("COMMIT");
+            res.json(result);
+        } catch(e) {
+            if (client) await client.query("ROLLBACK").catch(()=>{});
+            if (e.friendStatus) return res.status(e.friendStatus).json({message:e.message});
+            if (e.code==="55P03" || e.code==="40P01")
+                return res.status(409).json({message:"Another financial update is in progress. Try again shortly."});
+            fail(res,e);
+        } finally {
+            if (client) client.release();
+        }
+    }
+
+    app.patch("/friends", (req,res) => {
+        const newName = typeof req.body?.name==="string" ? req.body.name.trim() : "";
+        if (!newName || newName.length>120 || newName.includes(",") || /[\x00-\x1f\x7f]/.test(newName))
+            return res.status(400).json({message:"Enter a name of 1–120 characters without commas."});
+        return friendMutation(req,res,async(client,current,person)=>{
+            if (!current) throw friendError(404,"Friend no longer exists. Refresh the list.");
+            if (newName===person) return {person,newName,renamed:false};
+            const collision = await client.query(friendBalanceSQL +
+                " WHERE lower(btrim(b.person))=lower(btrim($2)) AND b.person<>$1 LIMIT 1",
+                [person,newName]);
+            if (collision.rows.length)
+                throw friendError(409,"A friend already uses that name. Choose a different name to avoid merging balances.");
+
+            await client.query("UPDATE expense_shares SET person=$2 WHERE person=$1",[person,newName]);
+            await client.query("UPDATE settlements SET person=$2 WHERE person=$1",[person,newName]);
+            // Move only list metadata; receipts and matched transaction IDs are unchanged.
+            await client.query(`
+                INSERT INTO friend_archive(person,owed,repaid)
+                SELECT $2,owed,repaid FROM friend_archive WHERE person=$1
+                ON CONFLICT(person) DO UPDATE SET owed=EXCLUDED.owed,repaid=EXCLUDED.repaid
+            `,[person,newName]);
+            await client.query("DELETE FROM friend_archive WHERE person=$1",[person]);
+            // An orphaned archive under the new name must not conceal an active friend.
+            if (!current.archived)
+                await client.query("DELETE FROM friend_archive WHERE person=$1",[newName]);
+            return {person,newName,renamed:true};
+        });
+    });
+
+    app.delete("/friends", (req,res) => friendMutation(req,res,async(client,current,person)=>{
+        if (!current) throw friendError(404,"Friend no longer exists. Refresh the list.");
+        if (!current.settled)
+            throw friendError(409,"Only friends with a zero balance can be removed. Settle the balance first.");
+        await client.query(`
+            INSERT INTO friend_archive(person,owed,repaid)
+            VALUES($1,$2::numeric,$3::numeric)
+            ON CONFLICT(person) DO UPDATE SET owed=EXCLUDED.owed,repaid=EXCLUDED.repaid
+        `,[person,current.owed,current.repaid]);
+        return {person,archived:true};
+    }));
+
+    app.post("/friends/restore", (req,res) => friendMutation(req,res,async(client,current,person)=>{
+        if (!current) throw friendError(404,"Friend no longer exists. Refresh the list.");
+        await client.query("DELETE FROM friend_archive WHERE person=$1",[person]);
+        return {person,archived:false};
+    }));
+
     app.get("/repayment-matches", async (req, res) => {
         try {
             await ensureSchema();

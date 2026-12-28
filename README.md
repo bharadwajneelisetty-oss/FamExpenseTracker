@@ -15,6 +15,7 @@ budgeting and shared expense management.
 - Delete transactions with confirmation and protection against Gmail re-import
 - Equal and custom expense splitting
 - Outstanding balances and repayment matching
+- Friend name editing and reversible removal of settled friends
 - Personal spending analytics
 - Monthly category budgets
 - Android background push notifications
@@ -30,6 +31,21 @@ Open a transaction from Overview or Transactions to hide or delete it.
 Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. PINs are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. Choose a longer PIN for stronger protection. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Use **Change PIN** with your current PIN, or **Forgot PIN?** with the private one-time recovery code shown on setup. Save that code separately. Changing or resetting the PIN invalidates previous vault tokens and replaces the recovery code. Neither the PIN nor recovery code is stored in plaintext. If you lose both, the app cannot recover hidden payments. Existing legacy passwords can be converted via Change PIN.
 
 The backend initializes the required visibility column, deletion-marker table and vault table automatically on the existing PostgreSQL database, retrying initialization after temporary connection failures.
+
+## Friend management
+
+Open **Friends** to edit or delete a friend. **Edit** changes their name in
+existing expense shares and recorded repayments in one database transaction;
+it does not change amounts, the original Gmail payment sender, or linked
+transaction IDs. Matching incoming credits uses the updated friend name.
+Names that conflict with another friend are rejected rather than merged.
+
+**Delete** removes only a zero-balance friend from the active list and saved
+friend suggestions. It keeps all expense splits, settlements, transactions
+and financial totals. Use **Show deleted friends → Restore** to return a
+friend to the list. If the friend's totals change, they reappear automatically.
+The backend enforces zero balance and the access key; the app never deletes
+financial rows through the friend-removal action.
 
 ## Gmail sync health and recovery
 

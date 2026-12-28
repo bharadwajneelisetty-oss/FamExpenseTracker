@@ -143,6 +143,7 @@ function Connected({base,session,logout}){
   const [search,setSearch]=useState(""),[filter,setFilter]=useState("All"),[busy,setBusy]=useState(false),
     [error,setError]=useState(""),[notice,setNotice]=useState(""),[sheet,setSheet]=useState(null),[lastSync,setLastSync]=useState(new Date()),[lastSettlement,setLastSettlement]=useState(null);
   const [vaultOpen,setVaultOpen]=useState(false);
+  const [showArchivedFriends,setShowArchivedFriends]=useState(false);
   const [health,setHealth]=useState(null),[healthUnavailable,setHealthUnavailable]=useState(false);
   const [reconnectGuide,setReconnectGuide]=useState(false);
   const healthRequest=useRef(0);
@@ -215,6 +216,9 @@ function Connected({base,session,logout}){
       if(result?.id)setLastSettlement({id:result.id,person:source.b?.person||source.r?.person});
     }
     if(source.kind==="undo")setLastSettlement(null);
+    if(source.kind==="friend-edit"&&result?.renamed){
+      setLastSettlement(old=>old?.person===result.person?{...old,person:result.newName}:old);
+    }
     if(source.kind==="visibility"){
       setTx(old=>old.filter(t=>t.transaction_id!==result.transaction_id));
       if(result.hidden&&source.t){
@@ -269,18 +273,44 @@ function Connected({base,session,logout}){
     </View>}
     renderItem={({item})=><View style={{backgroundColor:C.card}}><TxRow item={item} onPress={openTx}/></View>}
     ListEmptyComponent={<Empty icon="search-outline" title="No transactions found" body="Try another search or month."/>}/>;}
-  function friendsPage(){return <View style={{gap:15}}>
+  function friendsPage(){
+    const active=balances.filter(b=>!b.archived),archived=balances.filter(b=>b.archived);
+    const archivedNames=new Set(archived.map(b=>b.person));
+    const activeMatches=matches.filter(r=>!archivedNames.has(r.person));
+    function friendCard(b){
+      const settled=b.settled===true||(b.settled===undefined&&Number(b.balance)===0);
+      return <Card key={b.person} style={{gap:12}}>
+        <View style={{flexDirection:wide?"row":"column",gap:12,alignItems:wide?"center":"stretch"}}>
+        <View style={[S.row,{flex:wide?1:undefined,minWidth:0}]}>
+          <View style={S.avatar}><Txt style={{fontSize:20,fontWeight:"700",color:C.accent}}>{b.person.slice(0,1).toUpperCase()}</Txt></View>
+          <View style={{flex:1,minWidth:0}}><Txt style={S.h3}>{b.person}</Txt><Txt style={S.muted}>Repaid {money(b.repaid)}</Txt>{b.archived&&<Txt style={S.muted}>Removed from active list</Txt>}</View>
+          <Txt style={{fontWeight:"700",color:Number(b.balance)>0?C.green:C.muted}}>{money(b.balance)}</Txt>
+        </View>
+        <View style={[S.row,{flexWrap:"wrap",justifyContent:wide?"flex-end":"space-between"}]}>
+          {Number(b.balance)>0&&<Button secondary title="Record repayment" style={{minHeight:42}} onPress={()=>setSheet({kind:"repay",b})}/>}
+          <Pressable accessibilityRole="button" accessibilityLabel={"Edit "+b.person} onPress={()=>setSheet({kind:"friend-edit",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
+            <Icon name="create-outline" size={17}/><Txt style={S.link}>Edit</Txt>
+          </Pressable>
+          {b.archived?<Pressable accessibilityRole="button" accessibilityLabel={"Restore "+b.person} onPress={()=>setSheet({kind:"friend-restore",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
+            <Icon name="arrow-undo-outline" size={17}/><Txt style={S.link}>Restore</Txt>
+          </Pressable>:<Pressable accessibilityRole="button" accessibilityLabel={"Delete "+b.person} accessibilityState={{disabled:!settled}} disabled={!settled} onPress={()=>setSheet({kind:"friend-delete",b})} style={({pressed})=>[S.friendAction,{borderColor:"#634039"},!settled&&{opacity:.4},pressed&&{opacity:.7}]}>
+            <Icon name="trash-outline" size={17} color={C.red}/><Txt style={{fontSize:14,fontWeight:"700",color:C.red}}>Delete</Txt>
+          </Pressable>}
+        </View>
+        </View>
+        {!settled&&!b.archived&&<Txt style={S.muted}>Settle the balance before deleting this friend.</Txt>}
+      </Card>;
+    }
+    return <View style={{gap:15}}>
     <View style={S.hero}><Txt style={S.heroLabel}>Outstanding from friends · All time</Txt><Txt style={S.heroAmount}>{money(owed)}</Txt></View>
     <Heading title="Friend balances" sub="Recorded repayments are reflected here."/>
-    {!balances.length?<Empty title="No shared expenses yet" body="Open a paid transaction to split it with friends."/>:balances.map(b=><Card key={b.person} style={{gap:12}}>
-      <View style={S.row}><View style={S.avatar}><Txt style={{fontSize:20,fontWeight:"700",color:C.accent}}>{b.person.slice(0,1).toUpperCase()}</Txt></View>
-      <View style={{flex:1}}><Txt style={S.h3}>{b.person}</Txt><Txt style={S.muted}>Repaid {money(b.repaid)}</Txt></View>
-      <Txt style={{fontWeight:"700",color:Number(b.balance)>0?C.green:C.muted}}>{money(b.balance)}</Txt></View>
-      {Number(b.balance)>0&&<Button secondary title="Record repayment" onPress={()=>setSheet({kind:"repay",b})}/>}
-    </Card>)}
+    {!active.length?<Empty title={archived.length?"No active friends":"No shared expenses yet"} body={archived.length?"You can restore removed friends below.":"Open a paid transaction to split it with friends."}/>:active.map(friendCard)}
+    {!!archived.length&&<><Pressable accessibilityRole="button" accessibilityState={{expanded:showArchivedFriends}} onPress={()=>setShowArchivedFriends(old=>!old)} style={[S.row,{justifyContent:"space-between",paddingVertical:9}]}>
+      <Txt style={S.link}>{showArchivedFriends?"Hide":"Show"} deleted friends ({archived.length})</Txt><Icon name={showArchivedFriends?"chevron-up":"chevron-down"}/>
+    </Pressable>{showArchivedFriends&&archived.map(friendCard)}</>}
     {lastSettlement&&<Button secondary title={"Undo last recorded repayment · "+lastSettlement.person} onPress={()=>setSheet({kind:"undo",b:lastSettlement})}/>}
     <Heading title="Suggested repayments" sub="Review matching incoming transfers before updating balances."/>
-    {!matches.length?<Empty title="No matches to review" body="Matching credits will appear here automatically."/>:matches.map(r=><Card key={r.transaction_id} style={{gap:9}}>
+    {!activeMatches.length?<Empty title="No matches to review" body="Matching credits will appear here automatically."/>:activeMatches.map(r=><Card key={r.transaction_id} style={{gap:9}}>
       <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.person}</Txt><Txt style={S.muted}>{dateLabel(r.occurred_at)}</Txt></View><Txt style={S.label}>{money(r.amount)}</Txt></View>
       {r.manual?.length?r.manual.map(p=><Button secondary key={p.id} title={"Link existing repayment · "+dateLabel(p.occurred_at)} onPress={()=>setSheet({kind:"match",r,id:p.id})}/>)
       :<Button title="Review match" onPress={()=>setSheet({kind:"match",r,id:null})}/>}
@@ -531,6 +561,7 @@ function Editor({sheet,setSheet,api,month,after}){
     [newName,setNewName]=useState(""),[includeMe,setIncludeMe]=useState(true),[method,setMethod]=useState("equal"),
     [values,setValues]=useState({}),[loading,setLoading]=useState(kind==="split");
   const [remove,setRemove]=useState(false),[confirm,setConfirm]=useState(false);
+  const [friendName,setFriendName]=useState(b?.person||"");
   const lock=useRef(false);
   const close=()=>setSheet(null);
   async function run(fn,message){if(lock.current)return;lock.current=true;setBusy(true);setError("");try{const result=await fn();after(message,result,sheet);}catch(e){setError(e.message);}finally{lock.current=false;setBusy(false);}}
@@ -585,6 +616,26 @@ function Editor({sheet,setSheet,api,month,after}){
       </>}
     </>}
   </Dialog>;
+  if(kind==="friend-edit")return <Dialog title="Edit friend" sub={b.person} close={close} busy={busy}>
+    <Field label="Friend name" value={friendName} onChangeText={setFriendName} maxLength={120} editable={!busy} autoCapitalize="words"/>
+    <Txt style={S.muted}>This changes the name in all saved splits and repayments. Amounts and original FamApp transaction details stay the same. Use the sender name from Gmail if you want automatic repayment matching.</Txt>
+    <ErrorLine text={error}/>
+    <Button title={busy?"Saving…":"Save name"} icon="checkmark-outline" disabled={busy||!friendName.trim()||friendName.trim()===b.person||friendName.includes(",")} onPress={()=>run(()=>api("/friends","PATCH",{person:b.person,name:friendName.trim()}),"Friend renamed.")}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={close}/>
+  </Dialog>;
+  if(kind==="friend-delete")return <Dialog title="Delete friend?" sub={b.person+" · Balance "+money(b.balance)} close={close} busy={busy}>
+    <Txt>This removes the settled friend from the active list and saved friend suggestions. Their expense splits, repayments, transaction history and totals will not be deleted.</Txt>
+    <Txt style={S.muted}>You can restore them from Show deleted friends. They will also reappear if their financial activity changes.</Txt>
+    <ErrorLine text={error}/>
+    <Button danger title={busy?"Removing…":"Delete friend"} icon="trash-outline" disabled={busy} onPress={()=>run(()=>api("/friends","DELETE",{person:b.person}),"Friend removed. Payment history kept.")}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={close}/>
+  </Dialog>;
+  if(kind==="friend-restore")return <Dialog title="Restore friend?" sub={b.person} close={close} busy={busy}>
+    <Txt>This brings the friend back to your active list. No financial records will change.</Txt>
+    <ErrorLine text={error}/>
+    <Button title={busy?"Restoring…":"Restore friend"} icon="arrow-undo-outline" disabled={busy} onPress={()=>run(()=>api("/friends/restore","POST",{person:b.person}),"Friend restored.")}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={close}/>
+  </Dialog>;
   if(kind==="repay")return <Dialog title="Record repayment" sub={b.person+" owes "+money(b.balance)} close={close} busy={busy}>
     <Field label="Amount received (₹)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad"/>
     <Field label="Note (optional)" value={note} onChangeText={setNote}/><ErrorLine text={error}/>
@@ -617,6 +668,7 @@ const S=StyleSheet.create({
   top:{flexDirection:"row",alignItems:"center",paddingHorizontal:18,paddingTop:17,paddingBottom:8,gap:12},
   button:{minHeight:49,paddingHorizontal:16,paddingVertical:13,borderRadius:24,backgroundColor:C.accent,flexDirection:"row",gap:8,alignItems:"center",justifyContent:"center"},
   secondary:{backgroundColor:C.accentSoft,borderWidth:1,borderColor:"#315D46"},danger:{backgroundColor:C.danger},
+  friendAction:{minHeight:44,flexDirection:"row",alignItems:"center",justifyContent:"center",gap:7,paddingHorizontal:14,borderWidth:1,borderColor:C.line,borderRadius:15,backgroundColor:C.bg},
   chip:{borderRadius:20,paddingVertical:8,paddingHorizontal:12,backgroundColor:C.card,borderWidth:1,borderColor:C.line},chipOn:{backgroundColor:C.accent,borderColor:C.accent},
   chips:{flexDirection:"row",flexWrap:"wrap",gap:7},input:{minHeight:48,backgroundColor:C.card,borderColor:C.line,borderWidth:1,borderRadius:17,paddingHorizontal:14,paddingVertical:11,fontSize:15,color:C.ink},
   iconButton:{width:43,height:43,borderRadius:22,backgroundColor:C.card,borderColor:C.line,borderWidth:1,alignItems:"center",justifyContent:"center"},

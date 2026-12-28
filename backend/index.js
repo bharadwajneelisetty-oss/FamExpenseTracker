@@ -75,7 +75,8 @@ app.use((req, res, next) => {
         (["GET", "POST"].includes(req.method) && action === "shares") ||
         (req.method === "DELETE" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
         (req.method === "GET" && req.path === "/balances") ||
-        (req.method === "GET" && req.path === "/friends") ||
+        (["GET", "PATCH", "DELETE"].includes(req.method) && req.path === "/friends") ||
+        (req.method === "POST" && req.path === "/friends/restore") ||
         (["GET", "PUT", "DELETE"].includes(req.method) && req.path === "/budgets") ||
         (req.method === "POST" && req.path === "/settlements") ||
         (req.method === "POST" && req.path === "/sync") ||
@@ -739,6 +740,12 @@ app.patch("/transactions/:id/category", async (req, res) => {
 
 // SPLIT EXPENSE SUMMARY
 
+function splitVersion(shares) {
+    return crypto.createHash("sha256").update(JSON.stringify(
+        shares.map(s=>[String(s.id),s.person,String(s.owed_amount)])
+    )).digest("hex");
+}
+
 function splitSummary(
     totalPaise,
     shares,
@@ -762,7 +769,7 @@ function splitSummary(
         includeMe: includeMeOverride ?? (!exists || ownPaise > 0),
         exists,
         canEdit: !repaymentLocked,
-        version: shares.map(share => String(share.id)).join(","),
+        version: splitVersion(shares),
         shares
     };
 }
@@ -895,9 +902,7 @@ app.post("/transactions/:id/shares", async (req, res) => {
 
         const existingShares = existing.rows;
 
-        const currentVersion = existingShares
-            .map(share => String(share.id))
-            .join(",");
+        const currentVersion = splitVersion(existingShares);
 
         if (existingShares.length && !edit) {
 
@@ -1000,50 +1005,6 @@ app.post("/transactions/:id/shares", async (req, res) => {
         if (client) {
             client.release();
         }
-    }
-});
-
-// SAVED FRIENDS
-
-app.get("/friends", async (req, res) => {
-
-    try {
-
-        const result = await pool.query(
-            "SELECT person FROM expense_shares UNION SELECT person FROM settlements ORDER BY person"
-        );
-
-        res.json({
-            friends: result.rows.map(row => row.person)
-        });
-
-    } catch (error) {
-
-        console.log(error.message);
-
-        res.status(500).send("Failed to load friends");
-    }
-});
-
-// FRIEND BALANCES
-
-app.get("/balances", async (req, res) => {
-
-    try {
-
-        const result = await pool.query(
-            "WITH owed AS ( SELECT person, SUM(owed_amount) AS total_owed FROM expense_shares GROUP BY person ), repaid AS ( SELECT person, SUM(amount) AS total_repaid FROM settlements GROUP BY person ) SELECT COALESCE(o.person, r.person) AS person, COALESCE(o.total_owed, 0) AS owed, COALESCE(r.total_repaid, 0) AS repaid, COALESCE(o.total_owed, 0) - COALESCE(r.total_repaid, 0) AS balance FROM owed o FULL OUTER JOIN repaid r ON r.person = o.person ORDER BY balance DESC"
-        );
-
-        res.json({
-            balances: result.rows
-        });
-
-    } catch (error) {
-
-        console.log(error.message);
-
-        res.status(500).send("Failed to load balances");
     }
 });
 
