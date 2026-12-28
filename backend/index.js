@@ -1,6 +1,7 @@
 const express = require("express");
 const pool = require("./db");
 const { splitAmounts } = require("./splitAmounts");
+const { normalizeMerchant } = require("./dataTools");
 const { google } = require("googleapis");
 const { createSyncHealth, configured, configurationError, classify, MESSAGES } = require("./syncHealth");
 
@@ -75,6 +76,9 @@ app.use((req, res, next) => {
         (req.method === "PATCH" && ["reason", "category", "visibility"].includes(action)) ||
         (["GET", "POST"].includes(req.method) && action === "shares") ||
         (req.method === "DELETE" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
+        (req.method === "GET" && ["/exports","/trash","/friends/statement"].includes(req.path)) ||
+        (["GET","PUT","DELETE"].includes(req.method) && req.path === "/category-rules") ||
+        (req.method === "POST" && /^\/trash\/[^/]+\/restore\/?$/.test(req.path)) ||
         (req.method === "GET" && req.path === "/balances") ||
         (["GET", "PATCH", "DELETE"].includes(req.method) && req.path === "/friends") ||
         (req.method === "POST" && req.path === "/friends/restore") ||
@@ -88,7 +92,7 @@ app.use((req, res, next) => {
     console.log(
         "API CHECK:",
         req.method,
-        req.path.replace(/^\/transactions\/[^/]+/, "/transactions/:id"),
+        req.path.replace(/^\/(transactions|trash)\/[^/]+/, "/$1/:id"),
         "Allowed:",
         allowed
     );
@@ -431,6 +435,8 @@ let syncInProgress = false;
 
 async function syncTransactions(source) {
     await ensureFeatureSchema();
+    // Cleanup is best-effort, even if Gmail authorization is unavailable.
+    await notifyExpense.pruneTrash().catch(()=>console.error("Trash cleanup unavailable"));
     const client = await pool.connect();
 
     try {
@@ -509,6 +515,7 @@ async function syncTransactionsInner() {
 
         } while (pageToken);
 
+        const rules=await notifyExpense.categoryRules().catch(()=>new Map());
         let inserted = 0;
         let duplicates = 0;
         let skipped = 0;
@@ -575,14 +582,15 @@ async function syncTransactionsInner() {
                 type = "CREDIT";
             }
 
+            const category=type==="DEBIT"?rules.get(normalizeMerchant(match[3])):null;
             const result = await pool.query(
-                "INSERT INTO transactions (transaction_id, amount, person, occurred_at, type, status, reason) SELECT $1::text, $2::numeric, $3::text, ($4::timestamp AT TIME ZONE 'Asia/Kolkata'), $5::text, 'SUCCESS', NULL WHERE NOT EXISTS (SELECT 1 FROM deleted_transactions WHERE transaction_id = $1::text) ON CONFLICT (transaction_id) DO NOTHING",
+                `INSERT INTO transactions (transaction_id, amount, person, occurred_at, type, status, reason${category?", category":""}) SELECT $1::text, $2::numeric, $3::text, ($4::timestamp AT TIME ZONE 'Asia/Kolkata'), $5::text, 'SUCCESS', NULL${category?", $6":""} WHERE NOT EXISTS (SELECT 1 FROM deleted_transactions WHERE transaction_id = $1::text) ON CONFLICT (transaction_id) DO NOTHING`,
                 [
                     match[6],
                     Number(match[2].replace(/,/g, "")),
                     match[3],
                     match[5] + " " + match[4],
-                    type
+                    type,...(category?[category]:[])
                 ]
             );
 

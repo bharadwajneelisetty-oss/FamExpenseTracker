@@ -274,6 +274,7 @@ function Connected({base,session,logout}){
         if(month!=="all")setMonth(monthOf(result.occurred_at));
       }
     }
+    if(source.kind==="trash"&&result?.restored)knownIds.current.add(result.restored);
     if(source.kind==="friend-restore"&&result?.archived===false)
       setBalances(old=>old.map(b=>b.person===result.person?{...b,archived:false}:b));
     setSheet(null);setNotice(text);refresh();if(page==="Budgets")loadBudget();
@@ -337,6 +338,7 @@ function Connected({base,session,logout}){
         </View>
         <View style={[S.row,{flexWrap:"wrap",justifyContent:wide?"flex-end":"space-between"}]}>
           {Number(b.balance)>0&&<Button secondary title="Record repayment" style={{minHeight:42}} onPress={()=>setSheet({kind:"repay",b})}/>}
+          <Pressable accessibilityRole="button" accessibilityLabel={"View statement for "+b.person} onPress={()=>setSheet({kind:"friend-statement",b})} style={S.friendAction}><Icon name="list-outline" size={17}/><Txt style={S.link}>Statement</Txt></Pressable>
           {Number(b.repaid)>0&&<Pressable accessibilityRole="button" accessibilityLabel={"Edit repaid amount for "+b.person} onPress={()=>setSheet({kind:"repayment-history",b})} style={({pressed})=>[S.friendAction,pressed&&{opacity:.7}]}>
             <Icon name="cash-outline" size={17}/><Txt style={S.link}>Edit repaid amount</Txt>
           </Pressable>}
@@ -431,6 +433,12 @@ function Connected({base,session,logout}){
     <Card style={{gap:8}}><Heading title="Connection" sub="Your private cloud PostgreSQL-backed API"/><Txt style={S.muted}>App data refreshed: {lastSync.toLocaleTimeString("en-IN")}</Txt></Card>
     <Card style={{gap:12}}><Heading title="Notifications" sub={web?"Manage alerts for your registered Android device.":"Real background alerts need an Android build and FCM credentials."}/>
       {!web&&<Button title="Enable Android notifications" disabled={busy} onPress={()=>push(true)}/>}<Button secondary title="Disable registered notifications" disabled={busy} onPress={()=>push(false)}/></Card>
+    <Card style={{gap:12}}><Heading title="Data and organization" sub="Export visible transactions, recover deleted records and automate categories."/>
+      <Button secondary title="Export transactions" icon="download-outline" onPress={()=>setSheet({kind:"export",period:month})}/>
+      <Button secondary title="Recently deleted" icon="trash-outline" onPress={()=>setSheet({kind:"trash"})}/>
+      <Button secondary title="Smart categories" icon="pricetags-outline" onPress={()=>setSheet({kind:"rules"})}/>
+      <Txt style={S.muted}>Database backups are managed separately by the encrypted Mac backup task.</Txt>
+    </Card>
     <Card style={{gap:12}}><Heading title="Privacy" sub="Keep selected payments out of regular activity."/>
       <Button secondary title="Hidden payments" icon="lock-closed-outline" onPress={()=>setVaultOpen(true)}/></Card>
     <Card style={{gap:12}}><Heading title="Access" sub="Disconnect this device without deleting your data."/><Button title="Disconnect" danger onPress={logout}/></Card>
@@ -473,6 +481,7 @@ function HiddenVault({api,close,changed}){
     [selected,setSelected]=useState(null),[confirmDelete,setConfirmDelete]=useState(false),[search,setSearch]=useState(""),
     [busy,setBusy]=useState(false),[error,setError]=useState("");
   const lock=useRef(false),alive=useRef(true);
+  const [showTrash,setShowTrash]=useState(false);
   const validPin=v=>/^[0-9]{4,8}$/.test(v);
   const currentValid=pinOnly?validPin(password):password.length>0;
   useEffect(()=>{
@@ -491,7 +500,7 @@ function HiddenVault({api,close,changed}){
     return ()=>clearTimeout(timer);
   },[expiresAt,close]);
   function clearCredentials(){setPassword("");setNewPin("");setConfirm("");setRecoveryInput("");}
-  function clearHistory(){setToken("");setExpiresAt(0);setItems([]);setSelected(null);setConfirmDelete(false);setSearch("");}
+  function clearHistory(){setShowTrash(false);setToken("");setExpiresAt(0);setItems([]);setSelected(null);setConfirmDelete(false);setSearch("");}
   function switchMode(next){
     if(lock.current)return;
     clearCredentials();clearHistory();setRecoveryCode("");setSaved(false);setError("");setMode(next);
@@ -582,6 +591,10 @@ function HiddenVault({api,close,changed}){
       </>}
     </Dialog>;
   }
+  if(showTrash)return <Dialog title="Hidden recently deleted" sub="PIN-protected recovery" close={close} busy={false}>
+    <Button secondary title="Back to hidden payments" onPress={async()=>{setShowTrash(false);try{const r=await api("/hidden/transactions","GET",undefined,token);if(alive.current)setItems(r.transactions||[]);}catch(e){if(alive.current)setError(e.message);}}}/>
+    <TrashContent api={api} token={token} hidden changed={changed}/>
+  </Dialog>;
   return <Dialog title={selected?"Hidden transaction":"Hidden payments"} sub="Unlocked · locks automatically after 5 minutes" close={close} busy={busy}>
     {selected?<>
       <Button secondary title="Back to hidden payments" icon="chevron-back" disabled={busy} onPress={()=>{setSelected(null);setConfirmDelete(false);setError("");}}/>
@@ -590,8 +603,8 @@ function HiddenVault({api,close,changed}){
       <Txt style={S.muted}>Unhide this payment before editing its details.</Txt>
       <ErrorLine text={error}/>
       {!confirmDelete?<><Button title={busy?"Restoring…":"Unhide transaction"} icon="eye-outline" disabled={busy} onPress={()=>modify(false)}/><Button danger title="Delete transaction" icon="trash-outline" disabled={busy} onPress={()=>setConfirmDelete(true)}/></>:<>
-        <Txt style={S.error}>Permanently delete this payment and any unpaid split? This cannot be undone. Payments linked to repayments are protected.</Txt>
-        <Button danger title={busy?"Deleting…":"Delete permanently"} disabled={busy} onPress={()=>modify(true)}/>
+        <Txt style={S.error}>Move this hidden payment and its unpaid split to the PIN-protected recently deleted list for 30 days? Payments linked to repayments are protected.</Txt>
+        <Button danger title={busy?"Deleting…":"Move to recently deleted"} disabled={busy} onPress={()=>modify(true)}/>
         <Button secondary title="Cancel" disabled={busy} onPress={()=>setConfirmDelete(false)}/>
       </>}
     </>:<>
@@ -599,6 +612,7 @@ function HiddenVault({api,close,changed}){
       <Txt style={S.muted}>Hidden payments still count toward totals and friend balances.</Txt>
       {items.filter(t=>[t.person,t.reason,t.category,t.amount,sourceLabel(t)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))).map(t=><TxRow key={t.transaction_id} item={t} onPress={setSelected}/>)}
       {!items.length&&<Empty icon="eye-off-outline" title="No hidden payments" body="Hide a payment from its transaction details to find it here."/>}
+      <Button secondary title="Hidden recently deleted" icon="trash-outline" disabled={busy} onPress={()=>setShowTrash(true)}/>
       <Button secondary title="Change PIN" icon="key-outline" disabled={busy} onPress={()=>switchMode("change")}/>
       <Button secondary title="Lock hidden payments" icon="lock-closed-outline" onPress={close}/>
     </>}
@@ -653,6 +667,102 @@ function EntryForm({sheet,api,after,close}){
   </Dialog>;
 }
 
+function ExportDialog({api,close,month}){
+  const [period,setPeriod]=useState(month||monthOf(new Date())),[busy,setBusy]=useState(false),[error,setError]=useState(""),[done,setDone]=useState("");
+  const lock=useRef(false);
+  async function download(format){
+    if(lock.current)return;lock.current=true;setBusy(true);setError("");setDone("");
+    try{
+      const r=await api("/exports?month="+encodeURIComponent(period)+"&format="+format);
+      if(!/^FamExpense-(all|\d{4}-\d{2})\.(csv|xlsx)$/.test(r.filename)||typeof r.base64!=="string")throw Error("Unexpected export response.");
+      if(web){
+        const raw=atob(r.base64),bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
+        const url=URL.createObjectURL(new Blob([bytes],{type:r.mime}));
+        const a=document.createElement("a");a.href=url;a.download=r.filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+      }else{
+        const FS=require("expo-file-system/legacy"),Sharing=require("expo-sharing");
+        if(!await Sharing.isAvailableAsync())throw Error("File sharing is unavailable on this device.");
+        const path=FS.cacheDirectory+r.filename;
+        await FS.writeAsStringAsync(path,r.base64,{encoding:FS.EncodingType.Base64});
+        await Sharing.shareAsync(path,{mimeType:r.mime,dialogTitle:"Save or share transaction export"});
+        // Android's receiving app may still be reading. Leave the private cache file
+        // for the OS to reclaim instead of deleting prematurely.
+      }
+      setDone(r.count+" visible transactions exported.");
+    }catch(e){setError(e.message);}finally{lock.current=false;setBusy(false);}
+  }
+  return <Dialog title="Export transactions" sub="Choose a month or all months" close={close} busy={busy}>
+    <Period month={period} setMonth={setPeriod} all/>
+    <Txt style={S.muted}>Exports include visible cash and FamApp transactions, notes, and personal and shared amounts. Hidden and recently deleted details are excluded. Keep downloaded financial files private.</Txt>
+    <ErrorLine text={error}/>{!!done&&<Txt style={S.link}>{done}</Txt>}
+    <Button title={busy?"Preparing…":"Download Excel (.xlsx)"} icon="download-outline" disabled={busy} onPress={()=>download("xlsx")}/>
+    <Button secondary title="Download CSV" icon="document-text-outline" disabled={busy} onPress={()=>download("csv")}/>
+  </Dialog>;
+}
+
+function RulesDialog({api,close}){
+  const [rows,setRows]=useState([]),[merchant,setMerchant]=useState(""),[category,setCategory]=useState("Food"),[busy,setBusy]=useState(false),[error,setError]=useState(""),[loading,setLoading]=useState(true),[confirm,setConfirm]=useState(null);
+  const lock=useRef(false),alive=useRef(true);
+  async function load(){setLoading(true);try{const r=await api("/category-rules");if(alive.current){setRows(r.rules||[]);setError("");}}catch(e){if(alive.current)setError(e.message);}finally{if(alive.current)setLoading(false);}}
+  useEffect(()=>{alive.current=true;load();return()=>{alive.current=false;};},[api]);
+  async function save(remove){
+    if(lock.current)return;lock.current=true;setBusy(true);setError("");
+    try{await api("/category-rules",remove?"DELETE":"PUT",remove?{merchant:confirm.merchant}:{merchant:merchant.trim(),category});
+      if(alive.current){setConfirm(null);setMerchant("");await load();}
+    }catch(e){if(alive.current)setError(e.message);}finally{lock.current=false;if(alive.current)setBusy(false);}
+  }
+  return <Dialog title="Smart categories" sub="Remember categories for future imports" close={close} busy={busy}>
+    <Txt style={S.muted}>Rules match the exact FamApp recipient name, ignoring capitalization and extra spaces. Only future expense emails are categorized. Existing transactions and incoming payments are never changed.</Txt>
+    <Field label="Recipient / merchant" value={merchant} onChangeText={setMerchant} editable={!busy} maxLength={200} placeholder="e.g. College Canteen"/>
+    <View style={S.chips}>{categories.map(c=><Chip key={c} title={c} selected={category===c} onPress={()=>!busy&&setCategory(c)}/>)}</View>
+    <Button title="Save category rule" icon="checkmark-outline" disabled={busy||!merchant.trim()} onPress={()=>save(false)}/>
+    <ErrorLine text={error}/>
+    {loading?<ActivityIndicator color={C.accent}/>:<>{rows.map(r=><Card key={r.merchant_key} style={{gap:9}}>
+      <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.merchant}</Txt><Txt style={S.muted}>{r.category}</Txt></View>
+      <Pressable disabled={busy} onPress={()=>{setMerchant(r.merchant);setCategory(r.category);setConfirm(null);}}><Txt style={S.link}>Edit</Txt></Pressable>
+      <Pressable disabled={busy} onPress={()=>setConfirm(r)}><Icon name="trash-outline" color={C.red}/></Pressable></View>
+      {confirm?.merchant_key===r.merchant_key&&<><Txt>Remove this rule? Existing categories will stay unchanged.</Txt><Button danger title="Remove rule" disabled={busy} onPress={()=>save(true)}/><Button secondary title="Cancel" disabled={busy} onPress={()=>setConfirm(null)}/></>}
+    </Card>)}{!rows.length&&<Empty title="No rules yet" body="Add a merchant above to categorize future expenses automatically."/>}</>}
+  </Dialog>;
+}
+
+function TrashContent({api,token,hidden=false,changed}){
+  const [rows,setRows]=useState([]),[loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[error,setError]=useState(""),[selected,setSelected]=useState(null);
+  const alive=useRef(true),lock=useRef(false);
+  async function load(){setLoading(true);try{const r=await api("/trash?hidden="+hidden,"GET",undefined,token);if(alive.current){setRows(r.transactions||[]);setError("");}}catch(e){if(alive.current)setError(e.message);}finally{if(alive.current)setLoading(false);}}
+  useEffect(()=>{alive.current=true;load();return()=>{alive.current=false;};},[api,token,hidden]);
+  async function restore(){
+    if(lock.current||!selected)return;lock.current=true;setBusy(true);setError("");
+    try{const id=selected.transaction_id;await api("/trash/"+encodeURIComponent(id)+"/restore","POST",{hidden},token);
+      if(alive.current){setRows(old=>old.filter(t=>t.transaction_id!==id));setSelected(null);}changed("Transaction recovered.",id);
+    }catch(e){if(alive.current)setError(e.message);}finally{lock.current=false;if(alive.current)setBusy(false);}
+  }
+  return <View style={{gap:12}}>
+    <Txt style={S.muted}>Recover deleted transactions and their original unpaid splits within 30 days. Hidden payments stay hidden when recovered. Expired records cannot be recovered here.</Txt>
+    <ErrorLine text={error}/>
+    {loading?<ActivityIndicator color={C.accent}/>:rows.length?rows.map(t=><Card key={t.transaction_id} style={{gap:9}}>
+      <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{t.person}</Txt><Txt style={S.muted}>{sourceLabel(t)} · {dateLabel(t.occurred_at)}</Txt></View><Txt style={S.label}>{money(t.amount)}</Txt></View>
+      <Txt style={S.muted}>Recover by {syncDate(t.expires_at)}</Txt>
+      {selected?.transaction_id===t.transaction_id?<><Txt>Restore this record and recalculate totals? Saved split participant names are restored as they were at deletion.</Txt><Button title={busy?"Recovering…":"Confirm recovery"} disabled={busy} onPress={restore}/><Button secondary title="Cancel" disabled={busy} onPress={()=>setSelected(null)}/></>:<Button secondary title="Recover transaction" icon="arrow-undo-outline" disabled={busy} onPress={()=>setSelected(t)}/>}
+    </Card>):<Empty icon="trash-outline" title="No recently deleted transactions" body="Eligible deleted payments appear here for 30 days."/>}
+    <Button secondary title="Refresh deleted records" disabled={busy||loading} onPress={load}/>
+  </View>;
+}
+function FriendStatement({api,b,close}){
+  const [data,setData]=useState(null),[loading,setLoading]=useState(true),[error,setError]=useState(""),[attempt,setAttempt]=useState(0),[filter,setFilter]=useState("all");
+  useEffect(()=>{let alive=true;setLoading(true);setError("");api("/friends/statement?person="+encodeURIComponent(b.person)).then(r=>{if(alive)setData(r);}).catch(e=>{if(alive)setError(e.message);}).finally(()=>{if(alive)setLoading(false);});return()=>{alive=false;};},[api,b.person,attempt]);
+  const rows=(data?.items||[]).filter(r=>filter==="all"||r.kind===filter);
+  return <Dialog title="Friend statement" sub={b.person+" · All time"} close={close} busy={false}>
+    {loading?<ActivityIndicator color={C.accent}/>:error?<><ErrorLine text={error}/><Button secondary title="Retry" onPress={()=>setAttempt(n=>n+1)}/></>:data&&<>
+      <Card style={{gap:8}}>{[["Shared expenses",data.owed],["Repaid",data.repaid],["Outstanding",data.balance]].map(([label,v])=><View key={label} style={S.row}><Txt style={{flex:1}}>{label}</Txt><Txt style={S.h3}>{money(v)}</Txt></View>)}</Card>
+      <Txt style={S.muted}>Totals include hidden activity; private payment details are not listed here.</Txt>
+      <View style={S.chips}>{[["all","All"],["split","Shared expenses"],["repayment","Repayments"]].map(([v,label])=><Chip key={v} title={label} selected={filter===v} onPress={()=>setFilter(v)}/>)}</View>
+      {rows.length?rows.map(r=><Card key={r.kind+":"+r.id} style={{gap:5}}><View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.description}</Txt><Txt style={S.muted}>{r.kind==="split"?"Share owed":"Repayment"} · {dateLabel(r.occurred_at)}</Txt></View><Txt style={{color:r.kind==="repayment"?C.green:C.ink,fontWeight:"700"}}>{r.kind==="repayment"?"−":"+"}{money(r.amount)}</Txt></View>{!!r.note&&<Txt style={S.muted}>{r.note}</Txt>}</Card>):<Empty title="No visible records" body="Choose a different filter or check your friend balances."/>}
+    </>}
+    <Button secondary title="Close" onPress={close}/>
+  </Dialog>;
+}
+
 function RepaymentHistory({b,api,close,select}){
   const [rows,setRows]=useState([]),[loading,setLoading]=useState(true),[error,setError]=useState(""),[attempt,setAttempt]=useState(0);
   useEffect(()=>{let alive=true;setLoading(true);setError("");
@@ -702,6 +812,10 @@ function Editor({sheet,setSheet,api,month,after}){
   let allocation=[],splitError="";
   if(kind==="split"&&details)try{if(!selected.length)throw Error("Choose at least one friend.");allocation=splitAmounts(Math.round(Number(details.total)*100),participants.length,method,participants.map(p=>values[p.id]??""));}catch(e){splitError=e.message;}
   const path=t?"/transactions/"+encodeURIComponent(t.transaction_id):"";
+  if(kind==="export")return <ExportDialog api={api} close={close} month={sheet.period}/>;
+  if(kind==="rules")return <RulesDialog api={api} close={close}/>;
+  if(kind==="trash")return <Dialog title="Recently deleted" sub="30-day recovery" close={close} busy={false}><TrashContent api={api} changed={(message,id)=>after(message,{restored:id},sheet)}/></Dialog>;
+  if(kind==="friend-statement")return <FriendStatement api={api} b={b} close={close}/>;
   if(kind==="cash"||kind==="edit-entry")return <EntryForm sheet={sheet} api={api} after={after} close={close}/>;
   if(kind==="detail")return <Dialog title="Transaction details" sub={dateLabel(t.occurred_at)} close={close} busy={busy}>
     <View style={S.hero}><Txt style={S.heroLabel}>{t.person}</Txt><Txt style={S.heroAmount}>{money(t.amount)}</Txt>{t.type==="DEBIT"&&<Txt style={S.heroLabel}>Personal share: {money(personal(t))}</Txt>}</View>
@@ -729,10 +843,10 @@ function Editor({sheet,setSheet,api,month,after}){
     <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
   </Dialog>;
   if(kind==="delete")return <Dialog title="Delete transaction?" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
-    <Txt>This permanently removes this payment, its notes and any unpaid split from your tracker and recalculates your totals. {t.entry_source==="CASH"?"No cash is transferred.":"It will not be imported again from Gmail. No bank payment or email will be changed."}</Txt>
-    <Txt style={S.error}>This cannot be undone. To keep your financial records, hide the transaction instead.</Txt>
+    <Txt>This removes the payment and its unpaid split from your totals. Recover it in Settings → Recently deleted within 30 days. No real payment or Gmail message is changed.</Txt>
+    <Txt style={S.error}>After 30 days recovery expires. Hide instead if you want the payment to remain in your financial totals.</Txt>
     <ErrorLine text={error}/>
-    <Button danger title={busy?"Deleting…":"Delete permanently"} icon="trash-outline" disabled={busy} onPress={()=>run(()=>api(path,"DELETE"),"Transaction deleted.")}/>
+    <Button danger title={busy?"Deleting…":"Move to recently deleted"} icon="trash-outline" disabled={busy} onPress={()=>run(()=>api(path,"DELETE"),"Transaction moved to Recently deleted.")}/>
     <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
   </Dialog>;
   if(kind==="split")return <Dialog title="Split expense" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>

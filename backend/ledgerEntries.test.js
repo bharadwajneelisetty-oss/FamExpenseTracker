@@ -18,7 +18,7 @@ function edit(row,overrides={}){
 // Models the transaction, split, settlement and tombstone tables used by the handlers.
 // These are route-level unit tests; they do not connect to the user's live database.
 function fixture(){
-    let state={rows:{"gmail-1":imported()},deleted:{},shares:[],settlements:[]};
+    let state={rows:{"gmail-1":imported()},deleted:{},trash:{},shares:[],settlements:[]};
     let failWrite=false,failMigration=false,blocked=false;
     const routes={},queries=[];
     const app={};
@@ -32,6 +32,8 @@ function fixture(){
             if(failMigration)throw Error("mock migration failure");
             return {};
         }
+        if(q.startsWith("SELECT to_regclass('transaction_trash')"))return {rows:[{ready:true}]};
+        if(q.startsWith("INSERT INTO transaction_trash")){db.trash[args[0]]={snapshot:structuredClone(db.rows[args[0]]),shares:structuredClone(db.shares.filter(s=>s.transaction_id===args[0]))};return {};}
         if(q.startsWith("SELECT pg_advisory_xact_lock(hashtextextended"))return {};
         if(q.startsWith("SELECT pg_try_advisory_xact_lock"))return {rows:[{acquired:!blocked}]};
         if(q.startsWith("LOCK TABLE settlements"))return {};
@@ -187,6 +189,8 @@ test("deletion marks cash retry IDs and the original Gmail cursor, not corrected
     assert.equal((await f.call("DELETE","/transactions/:id")).code,200);
     assert.equal(f.state.deleted["gmail-1"].occurred_at,originalDate);
     assert.equal(f.state.deleted["gmail-1"].entry_source,"GMAIL");
+    assert.equal(f.state.trash["gmail-1"].snapshot.occurred_at,laterDate);
+    assert.equal(f.state.trash[cashId].snapshot.entry_source,"CASH");
     assert.ok(f.queries.some(({q})=>q.startsWith("SELECT pg_advisory_xact_lock(hashtextextended")));
 });
 test("failed migrations and writes roll back cleanly, then retry",async()=>{

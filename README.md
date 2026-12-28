@@ -21,6 +21,11 @@ receipts, and provides expense tracking, budgeting and shared expense management
 - Personal spending analytics
 - Monthly category budgets
 - Android background push notifications
+- CSV and Excel (.xlsx) transaction export
+- Recently deleted transaction recovery (30 days; hidden records remain PIN-protected)
+- Exact-recipient smart category rules for future Gmail expenses
+- Detailed per-friend statements
+- Optional encrypted daily Mac database backups and safe restore helper
 - Responsive dark-mode web and Android interfaces
 
 ## Transaction management
@@ -60,7 +65,7 @@ No bank payment or Gmail message is changed by these edits.
 Open a transaction from Overview or Transactions to hide or delete it.
 
 - **Hide:** Removes the transaction from regular activity, review lists and incoming repayment suggestions. It still counts toward spending, budgets and friend balances. Open **Settings → Hidden payments** to create a separate 4–8 digit numeric PIN on first use. Enter it each time to view, restore or delete hidden entries, across all months.
-- **Delete:** Permanently removes the transaction and its unpaid split from the tracker. Totals, budgets and friend balances recalculate. Transactions linked to recorded repayments are protected; hide them instead. Only the ID, source and original timestamp are retained to prevent Gmail re-import or resurrection from a cash save retry. The original Gmail message and payment are untouched.
+- **Delete:** Removes the transaction and unpaid split from financial totals. Recover eligible records for 30 days in Settings → Recently deleted (hidden records: unlock Hidden payments → Hidden recently deleted). Transactions linked to recorded repayments are protected. After expiry, scheduled sync prunes the private snapshot, but the ID, source and original timestamp remain as a tombstone preventing Gmail re-import or cash retries. Deletions made before this upgrade cannot be recovered. Recovery preserves original details and split participant names as saved at deletion; if a name was changed elsewhere later, review the restored split. No actual bank payment or email changes.
 
 Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. PINs are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. Choose a longer PIN for stronger protection. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Use **Change PIN** with your current PIN, or **Forgot PIN?** with the private one-time recovery code shown on setup. Save that code separately. Changing or resetting the PIN invalidates previous vault tokens and replaces the recovery code. Neither the PIN nor recovery code is stored in plaintext. If you lose both, the app cannot recover hidden payments. Existing legacy passwords can be converted via Change PIN.
 
@@ -95,6 +100,62 @@ financial ledger. The UI updates after server confirmation and refreshes in
 the background. Ordinary requests have a 20-second client deadline (manual
 Gmail sync has 120 seconds). A timeout does not prove a write failed: refresh
 before retrying. Cold starts or database connectivity can still cause delays.
+
+## Data tools
+
+- **Settings → Export transactions:** choose a month or all months and CSV or Excel.
+  The export includes visible payments, cash/FamApp source, notes and shared/personal amounts.
+  Hidden and deleted details are excluded; therefore export totals may differ from the full
+  dashboard. Downloads contain private financial information, so keep them secure.
+  Android saves to private cache and opens the native sharing sheet; choose a trusted destination.
+- **Settings → Smart categories:** add the exact recipient name printed in FamApp and select
+  a category. Matching ignores case and extra whitespace. Add, edit or delete rules.
+  Rules apply to future imported expenses only; existing and manually categorized records remain
+  unchanged. If rule lookup temporarily fails, Gmail imports continue with normal categories.
+- **Friends → Statement:** view all visible expense shares and repayments for a friend,
+  with totals (which include any hidden activity), item dates and notes. Hidden details are
+  omitted; the statement may not show every individual line included in its totals.
+- **Recently deleted:** snapshots are retained for up to 30 days, then become unavailable in
+  the app; scheduled sync attempts to purge expired snapshots. Backup copies may contain older
+  data until their own retention expires. Recovery is atomic and removes the import tombstone
+  only once the transaction and shares are restored successfully.
+
+## Encrypted database backup (Mac)
+
+This is an optional **local** backup task, not an always-on cloud service. It runs daily at
+9 AM Mac local time and at login, with one successful backup per day. The Mac must be
+available; if it is off for days no backups are produced during that time. Keep an additional
+secure copy of the encrypted snapshots and the separate recovery identity to survive disk loss.
+Never commit backups, credentials or keys.
+
+Install Homebrew tools (the pg_dump major version must be at least the server version):
+
+```bash
+brew install postgresql@17 age
+bash scripts/setup-backup-mac.sh
+```
+
+Copy a direct (non-pooled) Neon PostgreSQL connection URL when prompted. Input is hidden,
+and the connection is stored only in a private local PostgreSQL service file. The setup creates
+an age identity under `~/.config/famexpense-backup/identity.txt`. Save a separate offline copy
+of that identity: losing it makes the encrypted backups unrecoverable. The task pipes pg_dump
+straight into age encryption, saves files under `~/FamExpenseBackups/automatic` and removes
+encrypted backups older than 30 days only after a new successful backup. A failed task is
+recorded in `backup-error.log`; inspect the backup directory regularly. The setup verifies
+the first encrypted file can be decrypted, but does not test a live restore.
+
+To test recovery, create a NEW EMPTY database in Neon. Do not restore into production.
+Run with the encrypted file and supply the new direct database URL when prompted:
+
+```bash
+bash scripts/restore-backup-mac.sh ~/FamExpenseBackups/automatic/famexpense-YYYY-MM-DD.dump.age
+```
+
+The helper rejects the configured source database and nonempty targets, requires explicit
+confirmation, verifies decryption, and performs a single-transaction restore without destructive
+cleanup. Verify counts and application behavior against the new database before switching
+any deployment settings. A full dump contains private records and may contain stored OAuth
+tokens; never share the decrypted data.
 
 ## Gmail sync health and recovery
 
@@ -168,7 +229,14 @@ Credentials and financial records are excluded from source control.
 ## Setup
 
 Install Node.js and run npm ci separately in the backend
-and mobile directories.
+and mobile directories. For the export feature, install the SDK-compatible file and sharing
+modules in the mobile directory if not already present:
+
+```bash
+npx expo install expo-file-system expo-sharing
+```
+
+Rebuild the Android APK to include these native modules.
 
 Configure your own PostgreSQL database and the variables
 listed in backend/.env.example.

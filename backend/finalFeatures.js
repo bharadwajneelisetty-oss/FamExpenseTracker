@@ -853,13 +853,14 @@ module.exports = function installFeatures(app, pool) {
         } finally {if(client)client.release();}
     });
 
-    // Keep only the ID, source and original timestamp of deleted entries to prevent re-imports or retries.
+    // Preserve a private snapshot for 30 days; keep the tombstone indefinitely to prevent re-imports.
     // Lock against Gmail sync, split editing and repayment recording.
     app.delete("/transactions/:id", async (req, res) => {
         const id = req.params.id;
         let client;
         try {
             await ensureSchema();
+            await ensureUpgradeSchema();
             client = await pool.connect();
             await client.query("BEGIN");
 
@@ -905,6 +906,10 @@ module.exports = function installFeatures(app, pool) {
                 [id]
             );
             await client.query(
+                `INSERT INTO transaction_trash(transaction_id,snapshot,shares,hidden)
+                    SELECT t.transaction_id,to_jsonb(t),COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM expense_shares s WHERE s.transaction_id=t.transaction_id),'[]'::jsonb),t.hidden
+                    FROM transactions t WHERE t.transaction_id=$1`,[id]);
+            await client.query(
                 "DELETE FROM expense_shares WHERE transaction_id=$1", [id]
             );
             await client.query(
@@ -918,6 +923,154 @@ module.exports = function installFeatures(app, pool) {
         } finally {
             if (client) client.release();
         }
+    });
+
+    const tools = require("./dataTools");
+    // Independent, retryable migration; skip DDL on warm or already migrated databases.
+    let upgradePromise;
+    function ensureUpgradeSchema(){
+        if(!upgradePromise)upgradePromise=(async()=>{
+            const ready=(await pool.query("SELECT to_regclass('transaction_trash') IS NOT NULL AND to_regclass('category_rules') IS NOT NULL AS ready")).rows[0]?.ready;
+            if(ready)return;
+            const client=await pool.connect();
+            try{
+                await client.query("BEGIN");
+                await boundFriendTransaction(client);
+                await client.query("SELECT pg_advisory_xact_lock(7216543004::bigint)");
+                await client.query(`
+                    CREATE TABLE IF NOT EXISTS transaction_trash (
+                        transaction_id TEXT PRIMARY KEY,
+                        snapshot JSONB NOT NULL, shares JSONB NOT NULL,
+                        hidden BOOLEAN NOT NULL, deleted_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );
+                    CREATE INDEX IF NOT EXISTS transaction_trash_expiry ON transaction_trash(deleted_at);
+                    CREATE TABLE IF NOT EXISTS category_rules (
+                        merchant_key TEXT PRIMARY KEY, merchant TEXT NOT NULL, category TEXT NOT NULL
+                    );
+                `);
+                await client.query("COMMIT");
+            }catch(e){await client.query("ROLLBACK").catch(()=>{});throw e;}finally{client.release();}
+        })().catch(e=>{upgradePromise=undefined;throw e;});
+        return upgradePromise;
+    }
+    async function pruneTrash(){
+        await ensureUpgradeSchema();
+        await pool.query("DELETE FROM transaction_trash WHERE deleted_at <= now()-interval '30 days'");
+    }
+    async function categoryRules(){
+        await ensureUpgradeSchema();
+        const {rows}=await pool.query("SELECT merchant_key,category FROM category_rules");
+        return new Map(rows.map(r=>[r.merchant_key,r.category]));
+    }
+    const privateFailure=(res,e)=>{console.error("Data tools failed:",e.code||"unknown");return res.status(500).json({message:"Could not complete the request. Please try again."});};
+
+    // A normal export intentionally excludes hidden and deleted details, even with a vault token.
+    app.get("/exports",async(req,res)=>{
+        const month=req.query?.month,format=req.query?.format;
+        if(!tools.validPeriod(month)||!["csv","xlsx"].includes(format))
+            return res.status(400).json({message:"Choose a valid month and format."});
+        try{
+            await ensureSchema();
+            const result=await pool.query(`
+                SELECT t.transaction_id,to_char(t.occurred_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD HH24:MI:SS') AS date_ist,
+                    t.type,t.entry_source,t.person,t.category,t.amount::text,t.reason,
+                    COALESCE(s.owed,0)::text AS friends_share,
+                    CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount
+                FROM transactions t LEFT JOIN (SELECT transaction_id,SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id)
+                WHERE NOT t.hidden AND ($1='all' OR to_char(t.occurred_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM')=$1)
+                ORDER BY t.occurred_at DESC,t.transaction_id LIMIT 10001`,[month]);
+            if(result.rows.length>10000)return res.status(413).json({message:"Choose a single month to export fewer records."});
+            const report=tools.makeReport(result.rows,format,month);
+            if(report.base64.length>3500000)return res.status(413).json({message:"This export is too large. Choose a shorter period."});
+            res.json(report);
+        }catch(e){privateFailure(res,e);}
+    });
+
+    app.get("/category-rules",async(req,res)=>{
+        try{await ensureUpgradeSchema();res.json({rules:(await pool.query("SELECT merchant_key,merchant,category FROM category_rules ORDER BY merchant")).rows});}
+        catch(e){privateFailure(res,e);}
+    });
+    app.put("/category-rules",async(req,res)=>{
+        const {merchant,category}=req.body||{};
+        if(!tools.validMerchant(merchant)||!tools.categories.has(category))return res.status(400).json({message:"Enter a recipient and choose a category."});
+        try{
+            await ensureUpgradeSchema();
+            const result=await pool.query("INSERT INTO category_rules(merchant_key,merchant,category) VALUES($1,$2,$3) ON CONFLICT(merchant_key) DO UPDATE SET merchant=EXCLUDED.merchant,category=EXCLUDED.category RETURNING merchant_key,merchant,category",[tools.normalizeMerchant(merchant),merchant.trim(),category]);
+            res.json(result.rows[0]);
+        }catch(e){privateFailure(res,e);}
+    });
+    app.delete("/category-rules",async(req,res)=>{
+        const merchant=req.body?.merchant;
+        if(!tools.validMerchant(merchant))return res.status(400).json({message:"Choose a rule."});
+        try{await ensureUpgradeSchema();await pool.query("DELETE FROM category_rules WHERE merchant_key=$1",[tools.normalizeMerchant(merchant)]);res.json({deleted:true});}
+        catch(e){privateFailure(res,e);}
+    });
+
+    // Statement detail is filtered inside SQL. Full totals still include private rows,
+    // consistent with the existing Friends summary.
+    app.get("/friends/statement",async(req,res)=>{
+        const person=req.query?.person;
+        if(typeof person!=="string"||!person.trim()||person.length>120)return res.status(400).json({message:"Choose a valid friend."});
+        try{
+            await ensureSchema();
+            const result=await pool.query(`
+                WITH items AS (
+                    SELECT 'split' AS kind,s.id::text AS id,t.occurred_at,s.owed_amount AS amount,
+                           t.person AS description,t.reason AS note,t.entry_source,t.hidden
+                    FROM expense_shares s JOIN transactions t USING(transaction_id) WHERE s.person=$1
+                    UNION ALL
+                    SELECT 'repayment',p.id::text,p.occurred_at,p.amount,
+                           CASE WHEN p.source_transaction_id IS NULL THEN 'Manual repayment' ELSE 'Linked repayment' END,
+                           p.note,t.entry_source,COALESCE(t.hidden,p.source_transaction_id IS NOT NULL)
+                    FROM settlements p LEFT JOIN transactions t ON t.transaction_id=p.source_transaction_id WHERE p.person=$1
+                )
+                SELECT COALESCE(SUM(amount) FILTER(WHERE kind='split'),0)::text AS owed,
+                       COALESCE(SUM(amount) FILTER(WHERE kind='repayment'),0)::text AS repaid,
+                       COALESCE(SUM(CASE WHEN kind='split' THEN amount ELSE -amount END),0)::text AS balance,
+                       COALESCE(jsonb_agg(jsonb_build_object('kind',kind,'id',id,'occurred_at',occurred_at,'amount',amount::text,'description',description,'note',note,'entry_source',entry_source) ORDER BY occurred_at DESC,id DESC) FILTER(WHERE NOT hidden),'[]'::jsonb) AS items
+                FROM items`,[person]);
+            res.json(result.rows[0]);
+        }catch(e){privateFailure(res,e);}
+    });
+
+    app.get("/trash",async(req,res)=>{
+        const hidden=req.query?.hidden==="true";
+        try{
+            await ensureSchema();await ensureUpgradeSchema();
+            if(hidden&&!await canOpenHidden(req))return res.status(401).json({message:"Unlock Hidden payments again."});
+            const {rows}=await pool.query(`
+                SELECT transaction_id,snapshot->>'person' AS person,snapshot->>'amount' AS amount,
+                    snapshot->>'occurred_at' AS occurred_at,snapshot->>'entry_source' AS entry_source,
+                    snapshot->>'type' AS type,deleted_at,deleted_at+interval '30 days' AS expires_at
+                FROM transaction_trash WHERE hidden=$1 AND deleted_at>now()-interval '30 days' ORDER BY deleted_at DESC`,[hidden]);
+            res.json({transactions:rows});
+        }catch(e){privateFailure(res,e);}
+    });
+    app.post("/trash/:id/restore",async(req,res)=>{
+        const id=req.params.id,hidden=req.body?.hidden===true;
+        let client;
+        try{
+            await ensureSchema();await ensureUpgradeSchema();
+            if(hidden&&!await canOpenHidden(req))return res.status(401).json({message:"Unlock Hidden payments again."});
+            client=await pool.connect();await client.query("BEGIN");await boundFriendTransaction(client);
+            const syncLock=await client.query("SELECT pg_try_advisory_xact_lock(7216543001::bigint) AS acquired");
+            if(!syncLock.rows[0].acquired)throw friendError(409,"Gmail is syncing. Try restoring again shortly.");
+            if(cashIdPattern.test(id))await lockCashId(client,id);
+            const row=(await client.query("SELECT snapshot,shares FROM transaction_trash WHERE transaction_id=$1 AND hidden=$2 AND deleted_at>now()-interval '30 days' FOR UPDATE",[id,hidden])).rows[0];
+            if(!row)throw friendError(404,"Deleted transaction is unavailable or expired.");
+            if(hidden&&!await canOpenHidden(req,client))throw friendError(401,"Unlock Hidden payments again.");
+            // Recover the actual record and original shares as one transaction.
+            // Reject conflicts rather than overwrite an existing payment.
+            await client.query("INSERT INTO transactions SELECT (jsonb_populate_record(NULL::transactions,jsonb_set(snapshot,'{edit_version}',to_jsonb(COALESCE((snapshot->>'edit_version')::int,0)+1)))).* FROM transaction_trash WHERE transaction_id=$1",[id]);
+            await client.query("INSERT INTO expense_shares SELECT r.* FROM transaction_trash t CROSS JOIN LATERAL jsonb_populate_recordset(NULL::expense_shares,t.shares) r WHERE t.transaction_id=$1",[id]);
+            await client.query("DELETE FROM transaction_trash WHERE transaction_id=$1",[id]);
+            await client.query("DELETE FROM deleted_transactions WHERE transaction_id=$1",[id]);
+            await client.query("COMMIT");res.json({restored:id,hidden});
+        }catch(e){
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            if(e.code==="23505")return res.status(409).json({message:"A conflicting transaction exists. Refresh and retry."});
+            friendFailure(res,e);
+        }finally{if(client)client.release();}
     });
 
     app.put("/push-device", async (req, res) => {
@@ -1029,6 +1182,8 @@ module.exports = function installFeatures(app, pool) {
     );
 
     notifyExpense.ensureSchema = ensureSchema;
+    notifyExpense.pruneTrash = pruneTrash;
+    notifyExpense.categoryRules = categoryRules;
     Object.defineProperty(notifyExpense,"schema",{get:ensureSchema});
     return notifyExpense;
 };
