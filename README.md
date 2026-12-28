@@ -1,14 +1,16 @@
 # FamExpenseTracker
 
 A personal finance management application that automatically
-imports FamApp transaction emails and provides expense tracking,
-budgeting and shared expense management.
+imports FamApp transaction emails, records manual cash payments and
+receipts, and provides expense tracking, budgeting and shared expense management.
 
 ## Features
 
 - Automated Gmail transaction synchronization
 - Gmail sync health monitor with last success, expected next run, overdue warnings and Android authorization-failure alerts
-- Transaction history, search and filtering
+- Transaction history, search and filtering by FamApp or cash
+- Manual cash expense and income entry, included in the same financial totals
+- Transaction corrections with original Gmail record preservation and linked-payment protection
 - Expense categories and payment notes
 - PIN-protected hidden payments in Settings, without changing financial totals
 - Numeric PIN setup, PIN changes, and one-time recovery-code reset
@@ -23,10 +25,41 @@ budgeting and shared expense management.
 
 ## Transaction management
 
+### Cash and transaction corrections
+
+Tap **Add cash transaction** on Overview or Transactions to record cash spent
+or cash received, with amount, recipient/sender, date and time in IST,
+expense category, and optional notes. Review cash and FamApp entries together
+or filter by source in Transactions. Cash entries participate in the same
+spending, received totals, budgets, splits, search, and hidden-payment controls;
+record a cash receipt as a repayment only if it really was a repayment.
+Repayment suggestions still require explicit confirmation.
+
+Open a visible transaction and select **Edit transaction** to correct its amount,
+recipient/sender, payment date and time, category, or notes. Manual cash entries
+can also change direction (expense or received). Imported Gmail payment direction
+and transaction IDs remain immutable. The first amount/name/date correction of
+an imported payment saves its original details separately and displays them in
+the transaction detail view. Later edits do not overwrite that original record.
+Transactions with existing expense shares or linked repayments allow category
+and note changes only; the backend protects the linked financial records.
+Hidden entries must be restored through the PIN-protected vault before editing.
+Concurrent edits reject stale form versions rather than silently overwriting changes.
+
+Cash entries are distinguished from Gmail imports in PostgreSQL. Their dates
+(including deleted cash entries) cannot advance the Gmail sync cursor; corrected
+imports and deleted imported transactions use the original imported date.
+Retrying the same cash save within an open form cannot create a second row.
+Existing databases are upgraded automatically by adding source, original
+import, and edit-version fields; previously imported rows remain FamApp rows.
+No bank payment or Gmail message is changed by these edits.
+
+### Hide and delete
+
 Open a transaction from Overview or Transactions to hide or delete it.
 
 - **Hide:** Removes the transaction from regular activity, review lists and incoming repayment suggestions. It still counts toward spending, budgets and friend balances. Open **Settings → Hidden payments** to create a separate 4–8 digit numeric PIN on first use. Enter it each time to view, restore or delete hidden entries, across all months.
-- **Delete:** Permanently removes the transaction and its unpaid split from the tracker. Totals, budgets and friend balances recalculate. Transactions linked to recorded repayments are protected; hide them instead. An ID and timestamp are retained to prevent Gmail from importing the deleted transaction again. The original Gmail message and payment are untouched.
+- **Delete:** Permanently removes the transaction and its unpaid split from the tracker. Totals, budgets and friend balances recalculate. Transactions linked to recorded repayments are protected; hide them instead. Only the ID, source and original timestamp are retained to prevent Gmail re-import or resurrection from a cash save retry. The original Gmail message and payment are untouched.
 
 Both actions require the private access key. Viewing hidden details, restoring hidden rows, and deleting hidden rows also require a short-lived vault authorization. PINs are stored as salted scrypt hashes; five incorrect attempts cause a five-minute lockout. Choose a longer PIN for stronger protection. The unlocked screen closes when left or backgrounded and after five minutes. Hidden details are excluded from the regular transaction response; aggregated totals and friend balances remain visible. This is application-level privacy, not encryption against a database administrator. Use **Change PIN** with your current PIN, or **Forgot PIN?** with the private one-time recovery code shown on setup. Save that code separately. Changing or resetting the PIN invalidates previous vault tokens and replaces the recovery code. Neither the PIN nor recovery code is stored in plaintext. If you lose both, the app cannot recover hidden payments. Existing legacy passwords can be converted via Change PIN.
 

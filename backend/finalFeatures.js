@@ -5,12 +5,20 @@ module.exports = function installFeatures(app, pool) {
     function ensureSchema() {
         if (!schemaPromise) schemaPromise = pool.query(`
         ALTER TABLE transactions
-        ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE;
+        ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS entry_source TEXT NOT NULL DEFAULT 'GMAIL'
+            CHECK (entry_source IN ('GMAIL','CASH')),
+        ADD COLUMN IF NOT EXISTS original_import JSONB,
+        ADD COLUMN IF NOT EXISTS edit_version INTEGER NOT NULL DEFAULT 0;
 
         CREATE TABLE IF NOT EXISTS deleted_transactions (
             transaction_id TEXT PRIMARY KEY,
             occurred_at TIMESTAMPTZ NOT NULL
         );
+
+        ALTER TABLE deleted_transactions
+        ADD COLUMN IF NOT EXISTS entry_source TEXT NOT NULL DEFAULT 'GMAIL'
+            CHECK (entry_source IN ('GMAIL','CASH'));
 
         CREATE TABLE IF NOT EXISTS hidden_vault (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -61,6 +69,7 @@ module.exports = function installFeatures(app, pool) {
         )
         SELECT t.transaction_id,
                t.person AS sender,
+               t.entry_source,
                t.amount::text,
                t.occurred_at,
                f.person,
@@ -565,7 +574,150 @@ module.exports = function installFeatures(app, pool) {
         }
     });
 
-    // Keep only the ID and timestamp of deleted imports to prevent re-imports.
+    // Manual cash is a first-class ledger row, not a fake Gmail import.
+    // The UI supplies a retry ID (not a credential); all routes still require the main key.
+    const cashIdPattern = /^cash-[a-z0-9]{16,80}$/;
+    const entryCategories = new Set(["Food","Travel","Shopping","Education","Health","Bills","Entertainment","Other"]);
+    function parseEntry(body, creating) {
+        const {type,amount,person,occurredAt,category,reason} = body || {};
+        if (!["DEBIT","CREDIT"].includes(type)) throw Error("Choose expense or received.");
+        if (typeof amount !== "string" || !/^\d{1,12}(\.\d{1,2})?$/.test(amount) || Number(amount)<=0)
+            throw Error("Enter a positive amount with at most two decimal places.");
+        if (typeof person !== "string" || !person.trim() || person.trim().length>200 || /[\u0000-\u001f\u007f]/.test(person))
+            throw Error("Enter a valid recipient or sender (up to 200 characters).");
+        if (typeof occurredAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(occurredAt))
+            throw Error("Enter a valid payment date and time.");
+        const date = new Date(occurredAt);
+        if (!Number.isFinite(date.getTime()) || date.toISOString()!==occurredAt ||
+            date.getUTCFullYear()<1900 || date.getTime()>Date.now()+300000)
+            throw Error("Enter a real payment date and time that is not in the future.");
+        if (category !== null && !entryCategories.has(category) ||
+            type==="CREDIT" && category!==null || creating && type==="DEBIT" && category===null)
+            throw Error("Choose a valid expense category.");
+        if (typeof reason !== "string" || reason.length>1000 || reason.includes("\u0000"))
+            throw Error("Notes must be no more than 1000 characters.");
+        return {type,amount:Number(amount).toFixed(2),person:person.trim(),occurredAt,category,reason:reason.trim()||null};
+    }
+    function sameCore(row,entry) {
+        return row.type===entry.type && Number(row.amount)===Number(entry.amount) &&
+            String(row.person).trim()===entry.person && new Date(row.occurred_at).toISOString()===entry.occurredAt;
+    }
+    async function lockCashId(client,id) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))",[id]);
+    }
+    function entryError(res,e) {
+        if (e.code==="22003" || e.code==="22001") return res.status(400).json({message:"A value is too large for the ledger."});
+        console.error("Ledger write failed:", typeof e.code==="string"&&/^[A-Z0-9]{5}$/.test(e.code)?e.code:"unknown");
+        return res.status(500).json({message:"Could not save the transaction. Refresh and try again."});
+    }
+
+    app.post("/transactions", async (req,res) => {
+        const id=req.body?.id;
+        if (typeof id!=="string" || !cashIdPattern.test(id))
+            return res.status(400).json({message:"Invalid cash entry ID. Reopen the form."});
+        let entry;
+        try { entry=parseEntry(req.body,true); }
+        catch(e) { return res.status(400).json({message:e.message}); }
+        let client;
+        try {
+            await ensureSchema();
+            client=await pool.connect();
+            await client.query("BEGIN");
+            await lockCashId(client,id);
+            const deleted=await client.query("SELECT 1 FROM deleted_transactions WHERE transaction_id=$1",[id]);
+            if (deleted.rowCount) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({message:"This entry ID cannot be reused. Reopen the form."});
+            }
+            const existing=await client.query("SELECT * FROM transactions WHERE transaction_id=$1 FOR UPDATE",[id]);
+            if (existing.rowCount) {
+                const row=existing.rows[0];
+                if (row.hidden || row.entry_source!=="CASH" || !sameCore(row,entry) ||
+                    (entry.type==="DEBIT" && row.category!==entry.category) || (row.reason||null)!==entry.reason) {
+                    await client.query("ROLLBACK");
+                    return res.status(409).json({message:"This entry ID is already in use. Refresh before trying again."});
+                }
+                await client.query("COMMIT");
+                return res.json({transaction_id:id,occurred_at:row.occurred_at,created:false});
+            }
+            const inserted=await client.query(
+                `INSERT INTO transactions(transaction_id,amount,person,occurred_at,type,status,reason,entry_source,category)
+                    VALUES($1,$2::numeric,$3,$4::timestamptz,$5,'SUCCESS',$6,'CASH',${entry.category===null?"DEFAULT":"$7"}) RETURNING transaction_id,occurred_at`,
+                [id,entry.amount,entry.person,entry.occurredAt,entry.type,entry.reason,...(entry.category===null?[]:[entry.category])]
+            );
+            await client.query("COMMIT");
+            res.status(201).json({...inserted.rows[0],created:true});
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            entryError(res,e);
+        } finally { if(client)client.release(); }
+    });
+
+    app.patch("/transactions/:id", async (req,res) => {
+        let entry;
+        try { entry=parseEntry(req.body,false); }
+        catch(e) { return res.status(400).json({message:e.message}); }
+        const version=req.body?.version;
+        if (!Number.isSafeInteger(version) || version<0)
+            return res.status(400).json({message:"Reopen the transaction before editing."});
+        let client;
+        try {
+            await ensureSchema();
+            client=await pool.connect();
+            await client.query("BEGIN");
+            const id=req.params.id;
+            const current=await client.query("SELECT * FROM transactions WHERE transaction_id=$1 AND NOT hidden FOR UPDATE",[id]);
+            if (!current.rowCount) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({message:"Transaction not found. Restore hidden entries before editing."});
+            }
+            const row=current.rows[0];
+            if (row.edit_version!==version) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({message:"This transaction changed. Refresh and reopen it."});
+            }
+            const coreChanged=!sameCore(row,entry);
+            if (row.entry_source==="GMAIL" && row.type!==entry.type) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({message:"The direction of an imported payment cannot be changed."});
+            }
+            if (coreChanged) {
+                // Splits and repayment matching take the same transaction row lock.
+                const linked=await client.query(
+                    "SELECT (EXISTS (SELECT 1 FROM expense_shares WHERE transaction_id=$1) OR EXISTS (SELECT 1 FROM settlements WHERE source_transaction_id=$1)) AS locked",[id]
+                );
+                if (linked.rows[0].locked) {
+                    await client.query("ROLLBACK");
+                    return res.status(409).json({message:"This payment has a split or linked repayment. Only its category and notes can be edited."});
+                }
+            }
+            const result=await client.query(
+                `UPDATE transactions SET
+                    original_import=CASE WHEN entry_source='GMAIL' AND $8::boolean AND original_import IS NULL
+                        THEN jsonb_build_object('amount',amount::text,'person',person,'occurred_at',occurred_at,'type',type)
+                        ELSE original_import END,
+                    amount=CASE WHEN $8::boolean THEN $2::numeric ELSE amount END,
+                    person=CASE WHEN $8::boolean THEN $3::text ELSE person END,
+                    occurred_at=CASE WHEN $8::boolean THEN $4::timestamptz ELSE occurred_at END,
+                    type=CASE WHEN $8::boolean THEN $5::text ELSE type END,
+                    category=${entry.category===null?"DEFAULT":"$9"},reason=$6,edit_version=edit_version+1
+                    WHERE transaction_id=$1 AND edit_version=$7 AND NOT hidden
+                    RETURNING transaction_id,occurred_at,edit_version`,
+                [id,entry.amount,entry.person,entry.occurredAt,entry.type,entry.reason,version,coreChanged,...(entry.category===null?[]:[entry.category])]
+            );
+            if (!result.rowCount) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({message:"This transaction changed. Refresh and reopen it."});
+            }
+            await client.query("COMMIT");
+            res.json(result.rows[0]);
+        } catch(e) {
+            if(client)await client.query("ROLLBACK").catch(()=>{});
+            entryError(res,e);
+        } finally {if(client)client.release();}
+    });
+
+    // Keep only the ID, source and original timestamp of deleted entries to prevent re-imports or retries.
     // Lock against Gmail sync, split editing and repayment recording.
     app.delete("/transactions/:id", async (req, res) => {
         const id = req.params.id;
@@ -585,8 +737,9 @@ module.exports = function installFeatures(app, pool) {
                 });
             }
 
+            if (cashIdPattern.test(id)) await lockCashId(client,id);
             const transaction = await client.query(
-                "SELECT transaction_id, occurred_at, hidden FROM transactions WHERE transaction_id=$1 FOR UPDATE",
+                "SELECT transaction_id, COALESCE((original_import->>'occurred_at')::timestamptz, occurred_at) AS occurred_at, hidden, entry_source FROM transactions WHERE transaction_id=$1 FOR UPDATE",
                 [id]
             );
             if (!transaction.rowCount) {
@@ -612,8 +765,8 @@ module.exports = function installFeatures(app, pool) {
             }
 
             await client.query(
-                "INSERT INTO deleted_transactions(transaction_id,occurred_at) VALUES ($1,$2) ON CONFLICT (transaction_id) DO NOTHING",
-                [id, transaction.rows[0].occurred_at]
+                "INSERT INTO deleted_transactions(transaction_id,occurred_at,entry_source) SELECT transaction_id,COALESCE((original_import->>'occurred_at')::timestamptz,occurred_at),entry_source FROM transactions WHERE transaction_id=$1 ON CONFLICT (transaction_id) DO NOTHING",
+                [id]
             );
             await client.query(
                 "DELETE FROM expense_shares WHERE transaction_id=$1", [id]

@@ -40,6 +40,25 @@ const syncStates={
 const syncWarnings=new Set(["authentication_failed","configuration_missing","failed","overdue"]);
 const validAmount=s=>/^\d{1,12}(\.\d{1,2})?$/.test(String(s).trim())&&Number(s)>0;
 
+const sourceLabel=t=>t.entry_source==="CASH"?"Cash":"FamApp";
+function istInput(value){
+  const date=new Date(new Date(value).getTime()+330*60000).toISOString();
+  return {date:date.slice(0,10),time:date.slice(11,16)};
+}
+function fromIst(date,time){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!/^\d{2}:\d{2}$/.test(time))return null;
+  const d=new Date(date+"T"+time+":00+05:30");
+  if(!Number.isFinite(d.getTime()))return null;
+  const parts=istInput(d);
+  if(parts.date!==date||parts.time!==time||d.getTime()>Date.now()+300000||+date.slice(0,4)<1900)return null;
+  return d.toISOString();
+}
+// Stable for a form's lifetime so retrying a timed-out save cannot add it twice.
+function cashEntryId(){
+  const part=()=>Math.floor(Math.random()*0x100000000).toString(36).padStart(7,"0");
+  return "cash-"+Date.now().toString(36)+part()+part()+part();
+}
+
 function BrandMark({size=47}){
   return <View style={[S.brandMark,{width:size,height:size,borderRadius:size*.29,overflow:"hidden"}]}>
     <Image accessible accessibilityLabel="FamExpenseTracker ledger logo" source={require("./ledger-logo.webp")} resizeMode="cover" style={{width:size*1.16,height:size*1.16,flexShrink:0}}/>
@@ -80,7 +99,7 @@ function TxRow({item,onPress}){
     <View style={[S.avatar,{backgroundColor:debit?C.accentSoft:C.mint}]}><Icon name={debit?(icons[item.category]||"card-outline"):"arrow-down-outline"} color={debit?C.accent:C.green}/></View>
     <View style={{flex:1,minWidth:0,gap:3}}>
       <Txt numberOfLines={1} style={S.label}>{item.reason||item.person||"Transaction"}</Txt>
-      <Txt numberOfLines={1} style={S.muted}>{item.hidden?"Hidden · ":""}{item.category||(debit?"Uncategorized":"Received")} · {dateLabel(item.occurred_at)}</Txt>
+      <Txt numberOfLines={1} style={S.muted}>{item.hidden?"Hidden · ":""}{sourceLabel(item)} · {debit?(item.category||"Uncategorized"):"Received"} · {dateLabel(item.occurred_at)}</Txt>
     </View>
     <View style={{alignItems:"flex-end",gap:3,maxWidth:"44%"}}>
       <Txt style={{fontWeight:"700",color:debit?C.ink:C.green}}>{debit?"−":"+"}{money(item.amount)}</Txt>
@@ -126,7 +145,7 @@ export default function FinanceApp({nativeApi}){
     {session?<Connected base={base} session={session} logout={logout}/>:<View style={S.loginWrap}>
       <Card style={{maxWidth:440,width:"100%",padding:28,gap:18}}>
         <BrandMark size={62}/>
-        <Txt style={S.h1}>FamExpense</Txt><Txt style={[S.muted,{fontSize:15}]}>Independent tracker for FamApp transactions.</Txt>
+        <Txt style={S.h1}>FamExpense</Txt><Txt style={[S.muted,{fontSize:15}]}>Independent tracker for FamApp and cash transactions.</Txt>
         <Field label="Mobile access key" placeholder="Enter your private access key" secureTextEntry value={key} onChangeText={setKey} autoCapitalize="none" autoCorrect={false}/>
         <ErrorLine text={error}/><Button title={loading?"Connecting…":"Connect"} icon="lock-closed-outline" disabled={loading} onPress={()=>login(key)}/>
         <Txt style={S.muted}>{web?"Your key stays in memory until this browser tab is refreshed.":"Your access key is stored securely on this device."}</Txt>
@@ -175,7 +194,7 @@ function Connected({base,session,logout}){
     if(id!==requestId.current)return;
     if(jobs[0].status==="fulfilled"){
       const next=jobs[0].value.transactions||[];
-      const added=next.filter(t=>t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
+      const added=next.filter(t=>t.entry_source!=="CASH"&&t.type==="DEBIT"&&!t.reason&&!knownIds.current.has(t.transaction_id));
       knownIds.current=new Set(next.map(t=>t.transaction_id));
       if(added.length)setNotice(added.length+" new expense"+(added.length===1?"":"s")+" to review in Transactions.");
       setTx(next);setHiddenSummary(jobs[0].value.hiddenSummary||[]);setLastSync(new Date());
@@ -206,8 +225,9 @@ function Connected({base,session,logout}){
   const review=normalActivity.filter(t=>t.type==="DEBIT"&&!t.reason?.trim());
   const visible=monthly.filter(t=>{
     if(t.hidden)return false;
+    if((filter==="Cash"&&t.entry_source!=="CASH")||(filter==="FamApp"&&t.entry_source==="CASH"))return false;
     if(filter==="Paid"&&t.type!=="DEBIT"||filter==="Received"&&t.type!=="CREDIT"||filter==="Needs reason"&&(t.type!=="DEBIT"||t.reason?.trim()))return false;
-    return [t.person,t.reason,t.category,t.amount,t.transaction_id,dateLabel(t.occurred_at)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()));
+    return [t.person,t.reason,t.category,t.amount,t.transaction_id,sourceLabel(t),dateLabel(t.occurred_at)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()));
   });
   function openTx(t){setSheet({kind:"detail",t});}
   function navigate(p){setPage(p);setNotice("");}
@@ -229,23 +249,31 @@ function Connected({base,session,logout}){
     if(source.kind==="delete"){
       setTx(old=>old.filter(t=>t.transaction_id!==result.deleted));
     }
+    if(source.kind==="cash"||source.kind==="edit-entry"){
+      if(result?.transaction_id)knownIds.current.add(result.transaction_id);
+      if(result?.occurred_at){
+        setPage("Transactions");setFilter("All");setSearch("");
+        if(month!=="all")setMonth(monthOf(result.occurred_at));
+      }
+    }
     setSheet(null);setNotice(text);refresh();if(page==="Budgets")loadBudget();
   }
-  const top=<View style={S.top}>{!wide&&<BrandMark size={43}/>}<View style={{flex:1}}><Txt style={S.muted}>{page==="Overview"?"FamApp transactions":"Your expense tracker"}</Txt><Txt style={S.h1}>{page==="Overview"?"Your finances":page}</Txt></View>
+  const top=<View style={S.top}>{!wide&&<BrandMark size={43}/>}<View style={{flex:1}}><Txt style={S.muted}>{page==="Overview"?"FamApp & cash transactions":"Your expense tracker"}</Txt><Txt style={S.h1}>{page==="Overview"?"Your finances":page}</Txt></View>
     <Pressable accessibilityLabel="Refresh data" onPress={refresh} style={S.iconButton}><Icon name="refresh-outline" size={21}/></Pressable></View>;
   function overview(){return <View style={{gap:16}}>
     <Period month={month} setMonth={setMonth} all/>
+    <Button title="Add cash transaction" icon="add-circle-outline" onPress={()=>setSheet({kind:"cash"})}/>
     <View style={S.hero}>
       <View style={S.heroGlow} pointerEvents="none"/><View style={S.heroGlowSmall} pointerEvents="none"/>
       <View style={S.row}><Txt style={{color:"#A9CBB9",fontSize:14,flex:1}}>Personal spending · {monthName(month)}</Txt><View style={S.heroIcon}><Icon name="trending-down" size={21}/></View></View>
       <Txt style={[S.heroAmount,{fontSize:wide?46:37}]} adjustsFontSizeToFit numberOfLines={1}>{money(mine)}</Txt>
       <View style={S.heroDivider}/><View style={S.row}>
-        <View style={{flex:1}}><Txt style={S.heroLabel}>Cash paid</Txt><Txt style={S.heroValue}>{money(paid)}</Txt></View>
+        <View style={{flex:1}}><Txt style={S.heroLabel}>Total paid</Txt><Txt style={S.heroValue}>{money(paid)}</Txt></View>
         <View style={{flex:1}}><Txt style={S.heroLabel}>Friends' shares</Txt><Txt style={S.heroValue}>{money(paid-mine)}</Txt></View>
       </View>
     </View>
     <View style={{flexDirection:wide?"row":"column",gap:12}}>
-      <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="arrow-down-circle-outline"/><Txt style={S.muted}>Cash received</Txt></View><Txt style={S.h2}>{money(received)}</Txt></Card>
+      <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="arrow-down-circle-outline"/><Txt style={S.muted}>Total received</Txt></View><Txt style={S.h2}>{money(received)}</Txt></Card>
       <Card style={{flex:1,gap:8}}><View style={S.row}><Icon name="people-outline"/><Txt style={S.muted}>Total friends owe you · All time</Txt></View><Txt style={S.h2}>{money(owed)}</Txt></Card>
     </View>
     {review.length>0&&<Pressable accessibilityRole="button" onPress={()=>{setFilter("Needs reason");setSearch("");navigate("Transactions");}} style={S.reviewRow}>
@@ -267,8 +295,9 @@ function Connected({base,session,logout}){
     contentContainerStyle={S.content} refreshing={busy} onRefresh={refresh}
     ListHeaderComponent={<View style={{gap:13,marginBottom:8}}>
       <Period month={month} setMonth={setMonth} all/>
+      <Button title="Add cash transaction" icon="add-circle-outline" onPress={()=>setSheet({kind:"cash"})}/>
       <Field placeholder="Search names, amounts, categories…" value={search} onChangeText={setSearch}/>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Needs reason"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap:8}}>{["All","Paid","Received","Cash","FamApp","Needs reason"].map(f=><Chip key={f} title={f} selected={f===filter} onPress={()=>setFilter(f)}/>)}</ScrollView>
       <Txt style={S.muted}>{visible.length} transactions</Txt>
     </View>}
     renderItem={({item})=><View style={{backgroundColor:C.card}}><TxRow item={item} onPress={openTx}/></View>}
@@ -309,9 +338,9 @@ function Connected({base,session,logout}){
       <Txt style={S.link}>{showArchivedFriends?"Hide":"Show"} deleted friends ({archived.length})</Txt><Icon name={showArchivedFriends?"chevron-up":"chevron-down"}/>
     </Pressable>{showArchivedFriends&&archived.map(friendCard)}</>}
     {lastSettlement&&<Button secondary title={"Undo last recorded repayment · "+lastSettlement.person} onPress={()=>setSheet({kind:"undo",b:lastSettlement})}/>}
-    <Heading title="Suggested repayments" sub="Review matching incoming transfers before updating balances."/>
+    <Heading title="Suggested repayments" sub="Review matching incoming payments before updating balances."/>
     {!activeMatches.length?<Empty title="No matches to review" body="Matching credits will appear here automatically."/>:activeMatches.map(r=><Card key={r.transaction_id} style={{gap:9}}>
-      <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.person}</Txt><Txt style={S.muted}>{dateLabel(r.occurred_at)}</Txt></View><Txt style={S.label}>{money(r.amount)}</Txt></View>
+      <View style={S.row}><View style={{flex:1}}><Txt style={S.h3}>{r.person}</Txt><Txt style={S.muted}>{sourceLabel(r)} · {dateLabel(r.occurred_at)}</Txt></View><Txt style={S.label}>{money(r.amount)}</Txt></View>
       {r.manual?.length?r.manual.map(p=><Button secondary key={p.id} title={"Link existing repayment · "+dateLabel(p.occurred_at)} onPress={()=>setSheet({kind:"match",r,id:p.id})}/>)
       :<Button title="Review match" onPress={()=>setSheet({kind:"match",r,id:null})}/>}
     </Card>)}
@@ -384,7 +413,7 @@ function Connected({base,session,logout}){
     <Card style={{gap:12}}><Heading title="Access" sub="Disconnect this device without deleting your data."/><Button title="Disconnect" danger onPress={logout}/></Card>
   </View>;}
   const menu=<View style={[S.nav,wide?S.sidebar:S.bottomNav]}>
-    {wide&&<View style={{gap:7,padding:12,marginBottom:23}}><BrandMark/><Txt style={S.h2}>FamExpense</Txt><Txt style={S.muted}>FamApp transaction source</Txt></View>}
+    {wide&&<View style={{gap:7,padding:12,marginBottom:23}}><BrandMark/><Txt style={S.h2}>FamExpense</Txt><Txt style={S.muted}>FamApp & cash</Txt></View>}
     {pages.map(([name,icon])=><Pressable key={name} onPress={()=>navigate(name)} accessibilityRole="button" accessibilityState={{selected:page===name}} style={[wide?S.sideItem:S.navItem,page===name&&{backgroundColor:C.accentSoft}]}>
       <Icon name={icon} color={page===name?C.accent:C.muted}/><Txt numberOfLines={1} style={{fontSize:wide?15:11,fontWeight:page===name?"700":"500",color:page===name?C.accent:C.muted}}>{!wide&&name==="Transactions"?"Activity":!wide&&name==="Overview"?"Home":name}</Txt></Pressable>)}
     {wide&&<View style={{flex:1}}/>}
@@ -533,8 +562,9 @@ function HiddenVault({api,close,changed}){
   return <Dialog title={selected?"Hidden transaction":"Hidden payments"} sub="Unlocked · locks automatically after 5 minutes" close={close} busy={busy}>
     {selected?<>
       <Button secondary title="Back to hidden payments" icon="chevron-back" disabled={busy} onPress={()=>{setSelected(null);setConfirmDelete(false);setError("");}}/>
-      <View style={S.hero}><Txt style={S.heroLabel}>{selected.person||"Transaction"}</Txt><Txt style={S.heroAmount}>{money(selected.amount)}</Txt><Txt style={S.heroLabel}>{dateLabel(selected.occurred_at)}</Txt></View>
+      <View style={S.hero}><Txt style={S.heroLabel}>{selected.person||"Transaction"}</Txt><Txt style={S.heroAmount}>{money(selected.amount)}</Txt><Txt style={S.heroLabel}>{sourceLabel(selected)} · {dateLabel(selected.occurred_at)}</Txt></View>
       <Card style={{gap:8}}><Txt style={S.muted}>Reason</Txt><Txt>{selected.reason||"Not added"}</Txt><Txt style={S.muted}>Category</Txt><Txt>{selected.category||"Uncategorized"}</Txt>{selected.type==="DEBIT"&&<Txt style={S.muted}>Personal share: {money(personal(selected))}</Txt>}</Card>
+      <Txt style={S.muted}>Unhide this payment before editing its details.</Txt>
       <ErrorLine text={error}/>
       {!confirmDelete?<><Button title={busy?"Restoring…":"Unhide transaction"} icon="eye-outline" disabled={busy} onPress={()=>modify(false)}/><Button danger title="Delete transaction" icon="trash-outline" disabled={busy} onPress={()=>setConfirmDelete(true)}/></>:<>
         <Txt style={S.error}>Permanently delete this payment and any unpaid split? This cannot be undone. Payments linked to repayments are protected.</Txt>
@@ -544,7 +574,7 @@ function HiddenVault({api,close,changed}){
     </>:<>
       <Field placeholder="Search hidden payments" value={search} onChangeText={setSearch}/>
       <Txt style={S.muted}>Hidden payments still count toward totals and friend balances.</Txt>
-      {items.filter(t=>[t.person,t.reason,t.category,t.amount].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))).map(t=><TxRow key={t.transaction_id} item={t} onPress={setSelected}/>)}
+      {items.filter(t=>[t.person,t.reason,t.category,t.amount,sourceLabel(t)].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))).map(t=><TxRow key={t.transaction_id} item={t} onPress={setSelected}/>)}
       {!items.length&&<Empty icon="eye-off-outline" title="No hidden payments" body="Hide a payment from its transaction details to find it here."/>}
       <Button secondary title="Change PIN" icon="key-outline" disabled={busy} onPress={()=>switchMode("change")}/>
       <Button secondary title="Lock hidden payments" icon="lock-closed-outline" onPress={close}/>
@@ -552,10 +582,57 @@ function HiddenVault({api,close,changed}){
   </Dialog>;
 }
 
+function EntryForm({sheet,api,after,close}){
+  const t=sheet.t,creating=sheet.kind==="cash",cash=creating||t?.entry_source==="CASH";
+  const locked=!creating&&!!t?.core_locked;
+  const initial=istInput(t?.occurred_at||new Date());
+  const [type,setType]=useState(t?.type||"DEBIT"),[amount,setAmount]=useState(t?String(t.amount):""),
+    [person,setPerson]=useState(t?.person||""),[date,setDate]=useState(initial.date),[time,setTime]=useState(initial.time),
+    [category,setCategory]=useState(categories.includes(t?.category)?t.category:""),[reason,setReason]=useState(t?.reason||""),
+    [busy,setBusy]=useState(false),[error,setError]=useState("");
+  const [id]=useState(cashEntryId);
+  const lock=useRef(false);
+  const occurredAt=t&&date===initial.date&&time===initial.time?new Date(t.occurred_at).toISOString():fromIst(date,time);
+  const valid=validAmount(amount)&&!!person.trim()&&!!occurredAt&&(type==="CREDIT"||!creating||!!category);
+  async function save(){
+    if(!valid||lock.current)return;
+    lock.current=true;setBusy(true);setError("");
+    const body={type,amount:amount.trim(),person:person.trim(),occurredAt,
+      category:type==="DEBIT"?(category||null):null,reason};
+    try{
+      const result=creating?await api("/transactions","POST",{...body,id}):
+        await api("/transactions/"+encodeURIComponent(t.transaction_id),"PATCH",{...body,version:t.edit_version});
+      after(creating?"Cash transaction saved.":"Transaction updated.",result,sheet);
+    }catch(e){setError(e.message);}finally{lock.current=false;setBusy(false);}
+  }
+  return <Dialog title={creating?"Add cash transaction":"Edit transaction"} sub={cash?"Manual cash entry":"FamApp · original import kept"} close={close} busy={busy}>
+    {locked&&<Card style={{gap:5}}><Txt style={{color:C.amber,fontWeight:"600"}}>Linked financial record</Txt><Txt style={S.muted}>This transaction has a split or a linked repayment. You can edit its category and notes, but not its amount, name, date or direction.</Txt></Card>}
+    {cash&&!locked?<View style={S.chips}>
+      <Chip title="Cash expense" selected={type==="DEBIT"} onPress={()=>!busy&&setType("DEBIT")}/>
+      <Chip title="Cash received" selected={type==="CREDIT"} onPress={()=>!busy&&setType("CREDIT")}/>
+    </View>:<Txt style={S.label}>{type==="DEBIT"?"Expense":"Received"}</Txt>}
+    <Field label="Amount (₹)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad" maxLength={15} editable={!busy&&!locked} placeholder="0.00"/>
+    <Field label={type==="DEBIT"?"Paid to":"Received from"} value={person} onChangeText={setPerson} editable={!busy&&!locked} maxLength={200} placeholder={type==="DEBIT"?"Shop or person":"Person or source"}/>
+    <View style={[S.row,{alignItems:"flex-start"}]}>
+      <View style={{flex:1}}><Field label="Date (YYYY-MM-DD)" value={date} onChangeText={setDate} editable={!busy&&!locked} maxLength={10} placeholder="YYYY-MM-DD"/></View>
+      <View style={{width:110}}><Field label="Time (IST)" value={time} onChangeText={setTime} editable={!busy&&!locked} maxLength={5} placeholder="HH:MM"/></View>
+    </View>
+    {!occurredAt&&<Txt style={S.muted}>Use a valid past or current date and 24-hour time, in IST.</Txt>}
+    {type==="DEBIT"&&<><Txt style={S.label}>Category {creating?"":"(optional)"}</Txt><View style={S.chips}>
+      {(!creating?["Uncategorized",...categories]:categories).map(c=><Chip key={c} title={c} selected={c==="Uncategorized"?!category:category===c} onPress={()=>!busy&&setCategory(c==="Uncategorized"?"":c)}/>)}
+    </View></>}
+    <Field label="Reason / notes (optional)" value={reason} onChangeText={setReason} editable={!busy} maxLength={1000} multiline placeholder="What was this for?"/>
+    {creating&&<Txt style={S.muted}>Adds a cash record to your tracker only. No payment is made.</Txt>}
+    {!creating&&!cash&&!locked&&<Txt style={S.muted}>Corrections change your tracker totals; the original Gmail payment details are preserved.</Txt>}
+    <ErrorLine text={error}/>
+    <Button title={busy?"Saving…":creating?"Save cash transaction":"Save changes"} icon="checkmark-outline" disabled={busy||!valid} onPress={save}/>
+    <Button secondary title="Cancel" disabled={busy} onPress={close}/>
+  </Dialog>;
+}
+
 function Editor({sheet,setSheet,api,month,after}){
   const {kind,t,b,r,id}=sheet;
-  const [reason,setReason]=useState(t?.reason||""),[category,setCategory]=useState(t?.category||""),
-    [amount,setAmount]=useState(b?.budget_limit?String(b.budget_limit):""),[note,setNote]=useState(""),
+  const [amount,setAmount]=useState(b?.budget_limit?String(b.budget_limit):""),[note,setNote]=useState(""),
     [busy,setBusy]=useState(false),[error,setError]=useState("");
   const [details,setDetails]=useState(null),[friends,setFriends]=useState([]),[selected,setSelected]=useState([]),
     [newName,setNewName]=useState(""),[includeMe,setIncludeMe]=useState(true),[method,setMethod]=useState("equal"),
@@ -575,12 +652,20 @@ function Editor({sheet,setSheet,api,month,after}){
   let allocation=[],splitError="";
   if(kind==="split"&&details)try{if(!selected.length)throw Error("Choose at least one friend.");allocation=splitAmounts(Math.round(Number(details.total)*100),participants.length,method,participants.map(p=>values[p.id]??""));}catch(e){splitError=e.message;}
   const path=t?"/transactions/"+encodeURIComponent(t.transaction_id):"";
+  if(kind==="cash"||kind==="edit-entry")return <EntryForm sheet={sheet} api={api} after={after} close={close}/>;
   if(kind==="detail")return <Dialog title="Transaction details" sub={dateLabel(t.occurred_at)} close={close} busy={busy}>
     <View style={S.hero}><Txt style={S.heroLabel}>{t.person}</Txt><Txt style={S.heroAmount}>{money(t.amount)}</Txt>{t.type==="DEBIT"&&<Txt style={S.heroLabel}>Personal share: {money(personal(t))}</Txt>}</View>
-    <Field label="Reason" value={reason} onChangeText={setReason} placeholder="What was this for?"/>
-    {t.type==="DEBIT"&&<><Txt style={S.label}>Category</Txt><View style={S.chips}>{categories.map(c=><Chip key={c} title={c} selected={category===c} onPress={()=>setCategory(c)}/>)}</View></>}
-    <ErrorLine text={error}/>
-    <Button title={busy?"Saving…":"Save details"} disabled={busy||(!reason.trim()&&!category)} onPress={()=>run(async()=>{if(reason.trim()&&reason.trim()!==t.reason)await api(path+"/reason","PATCH",{reason:reason.trim()});if(category&&category!==t.category)await api(path+"/category","PATCH",{category});},"Transaction updated.")}/>
+    <Card style={{gap:8}}>
+      <View style={S.row}><Icon name={t.entry_source==="CASH"?"cash-outline":"mail-outline"}/><Txt style={S.label}>{sourceLabel(t)} · {t.type==="DEBIT"?"Expense":"Received"}</Txt></View>
+      {t.type==="DEBIT"&&<Txt style={S.muted}>Category: {t.category||"Uncategorized"}</Txt>}
+      <Txt style={S.muted}>Reason: {t.reason||"Not recorded"}</Txt>
+      {!!t.original_import&&<View style={{gap:4,borderTopWidth:1,borderTopColor:C.line,paddingTop:8}}>
+        <Txt style={S.label}>Original FamApp record</Txt>
+        <Txt style={S.muted}>{t.original_import.person} · {money(t.original_import.amount)}</Txt>
+        <Txt style={S.muted}>{dateLabel(t.original_import.occurred_at)}</Txt>
+      </View>}
+    </Card>
+    <Button title="Edit transaction" icon="create-outline" disabled={busy} onPress={()=>setSheet({kind:"edit-entry",t})}/>
     {t.type==="DEBIT"&&<Button secondary title={Number(t.friends_share)>0?"View or edit split":"Split expense"} icon="people-outline" disabled={busy} onPress={()=>setSheet({kind:"split",t})}/>}
     <View style={{borderTopWidth:1,borderTopColor:C.line,paddingTop:12,gap:10}}>
       <Button secondary title={t.hidden?"Unhide transaction":"Hide transaction"} icon={t.hidden?"eye-outline":"eye-off-outline"} disabled={busy} onPress={()=>setSheet({kind:"visibility",t})}/>
@@ -594,7 +679,7 @@ function Editor({sheet,setSheet,api,month,after}){
     <Button secondary title="Cancel" disabled={busy} onPress={()=>setSheet({kind:"detail",t})}/>
   </Dialog>;
   if(kind==="delete")return <Dialog title="Delete transaction?" sub={money(t.amount)+" · "+(t.reason||t.person)} close={close} busy={busy}>
-    <Txt>This permanently removes this payment, its notes and any unpaid split from your tracker and recalculates your totals. It will not be imported again from Gmail. No bank payment or email will be changed.</Txt>
+    <Txt>This permanently removes this payment, its notes and any unpaid split from your tracker and recalculates your totals. {t.entry_source==="CASH"?"No cash is transferred.":"It will not be imported again from Gmail. No bank payment or email will be changed."}</Txt>
     <Txt style={S.error}>This cannot be undone. To keep your financial records, hide the transaction instead.</Txt>
     <ErrorLine text={error}/>
     <Button danger title={busy?"Deleting…":"Delete permanently"} icon="trash-outline" disabled={busy} onPress={()=>run(()=>api(path,"DELETE"),"Transaction deleted.")}/>
@@ -618,7 +703,7 @@ function Editor({sheet,setSheet,api,month,after}){
   </Dialog>;
   if(kind==="friend-edit")return <Dialog title="Edit friend" sub={b.person} close={close} busy={busy}>
     <Field label="Friend name" value={friendName} onChangeText={setFriendName} maxLength={120} editable={!busy} autoCapitalize="words"/>
-    <Txt style={S.muted}>This changes the name in all saved splits and repayments. Amounts and original FamApp transaction details stay the same. Use the sender name from Gmail if you want automatic repayment matching.</Txt>
+    <Txt style={S.muted}>This changes the name in all saved splits and repayments. Amounts and original FamApp transaction details stay the same. Use the sender name on the incoming payment for repayment suggestions.</Txt>
     <ErrorLine text={error}/>
     <Button title={busy?"Saving…":"Save name"} icon="checkmark-outline" disabled={busy||!friendName.trim()||friendName.trim()===b.person||friendName.includes(",")} onPress={()=>run(()=>api("/friends","PATCH",{person:b.person,name:friendName.trim()}),"Friend renamed.")}/>
     <Button secondary title="Cancel" disabled={busy} onPress={close}/>

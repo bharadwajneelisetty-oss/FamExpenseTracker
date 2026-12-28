@@ -68,7 +68,8 @@ app.use((req, res, next) => {
             req.path === "/repayment-matches") ||
         (["PUT","DELETE"].includes(req.method) &&
             req.path === "/push-device") ||
-        (req.method === "GET" && req.path === "/transactions") ||
+        (["GET", "POST"].includes(req.method) && req.path === "/transactions") ||
+        (req.method === "PATCH" && /^\/transactions\/[^/]+\/?$/.test(req.path)) ||
         (req.method === "GET" && ["/hidden/status", "/hidden/transactions"].includes(req.path)) ||
         (req.method === "POST" && ["/hidden/setup", "/hidden/unlock", "/hidden/change", "/hidden/reset"].includes(req.path)) ||
         (req.method === "PATCH" && ["reason", "category", "visibility"].includes(action)) ||
@@ -341,7 +342,7 @@ app.get("/transactions", async (req, res) => {
         await ensureFeatureSchema();
 
         const result = await pool.query(
-            "SELECT t.*, to_char(t.occurred_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM') AS month, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) ORDER BY t.occurred_at DESC"
+            "SELECT t.*, (EXISTS (SELECT 1 FROM expense_shares x WHERE x.transaction_id=t.transaction_id) OR EXISTS (SELECT 1 FROM settlements p WHERE p.source_transaction_id=t.transaction_id)) AS core_locked, to_char(t.occurred_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM') AS month, COALESCE(s.owed,0) AS friends_share, CASE WHEN t.type='DEBIT' THEN GREATEST(t.amount-COALESCE(s.owed,0),0) ELSE 0 END AS personal_amount FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(owed_amount) AS owed FROM expense_shares GROUP BY transaction_id) s USING(transaction_id) ORDER BY t.occurred_at DESC"
         );
 
         // Return individual details only for visible rows. Hidden payments still
@@ -381,7 +382,7 @@ app.get("/sync/preview", async (req, res) => {
         await ensureFeatureSchema();
 
         const result = await pool.query(
-            "SELECT GREATEST((SELECT MAX(occurred_at) FROM transactions), (SELECT MAX(occurred_at) FROM deleted_transactions)) AS latest"
+            "SELECT GREATEST((SELECT MAX(COALESCE((original_import->>'occurred_at')::timestamptz, occurred_at)) FROM transactions WHERE entry_source='GMAIL'), (SELECT MAX(occurred_at) FROM deleted_transactions WHERE entry_source='GMAIL')) AS latest"
         );
 
         const latest = result.rows[0].latest;
@@ -470,7 +471,7 @@ async function syncTransactionsInner() {
     try {
 
         const result = await pool.query(
-            "SELECT GREATEST((SELECT MAX(occurred_at) FROM transactions), (SELECT MAX(occurred_at) FROM deleted_transactions)) AS latest"
+            "SELECT GREATEST((SELECT MAX(COALESCE((original_import->>'occurred_at')::timestamptz, occurred_at)) FROM transactions WHERE entry_source='GMAIL'), (SELECT MAX(occurred_at) FROM deleted_transactions WHERE entry_source='GMAIL')) AS latest"
         );
 
         const latest = result.rows[0].latest;
@@ -664,7 +665,7 @@ app.patch("/transactions/:id/reason", async (req, res) => {
         }
 
         const result = await pool.query(
-            "UPDATE transactions SET reason = $1 WHERE transaction_id = $2 AND NOT hidden RETURNING transaction_id, reason",
+            "UPDATE transactions SET reason = $1, edit_version = edit_version + 1 WHERE transaction_id = $2 AND NOT hidden RETURNING transaction_id, reason",
             [reason.trim(), id]
         );
 
@@ -715,7 +716,7 @@ app.patch("/transactions/:id/category", async (req, res) => {
         await ensureFeatureSchema();
 
         const result = await pool.query(
-            "UPDATE transactions SET category = $1 WHERE transaction_id = $2 AND type = 'DEBIT' AND NOT hidden RETURNING transaction_id, category",
+            "UPDATE transactions SET category = $1, edit_version = edit_version + 1 WHERE transaction_id = $2 AND type = 'DEBIT' AND NOT hidden RETURNING transaction_id, category",
             [category, id]
         );
 
